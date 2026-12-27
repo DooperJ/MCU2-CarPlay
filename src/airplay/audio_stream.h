@@ -70,6 +70,7 @@ private:
     int late_ = 0;         // in a row, behind next_seq_
     uint64_t logged_lost_ = 0;
     uint64_t last_lost_log_ms_ = 0;
+    uint64_t last_rx_ms_ = 0, longest_wait_ms_ = 0, long_waits_ = 0; // between two packets
 };
 
 // Microphone uplink packetizer (seals PCM BE or Opus into AirPlay RTP + ChaCha20-Poly1305)

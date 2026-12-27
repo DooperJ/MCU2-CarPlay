@@ -34,6 +34,19 @@ constexpr size_t kVoiceReprimeFrames = 48000 * 30 / 1000;  // 1440 frames
 constexpr size_t kVoiceTargetFrames = 48000 * 40 / 1000;   // 1920 frames
 constexpr size_t kVoiceMaxFrames = 48000 * 300 / 1000;     // 14400 frames
 
+// The same over Wi-Fi (Opus). Whenever the car looks for networks the radio is away from the phone's channel
+// again and again: no packet is lost, but they come late. Measured in a call with the 40 ms above: 17 gaps
+// in 42 s, none lost. Packets then came up to 86 ms late, so 100 ms stay here; the other 80 ms go on to the
+// sound card. A gap makes the buffer larger.
+constexpr size_t kWifiVoicePrimeFrames = 48000 * 180 / 1000;
+constexpr size_t kWifiVoiceReprimeFrames = 48000 * 120 / 1000;
+constexpr size_t kWifiVoiceTargetFrames = 48000 * 100 / 1000;
+constexpr size_t kWifiVoiceGrowFrames = 48000 * 20 / 1000;
+constexpr size_t kWifiVoiceMaxTargetFrames = 48000 * 160 / 1000;
+constexpr size_t kWifiVoiceMaxFrames = 48000 * 400 / 1000;
+
+constexpr size_t kStopFadeFrames = 480;             // 10ms: a stream that ends in the middle of the sound
+constexpr uint64_t kStopFadeMaxAgeMs = 200;
 constexpr int kFadeFrames = 96;                     // 2ms linear fade-in/fade-out @ 48kHz
 constexpr float kDuckTarget = 0.25f;                // -12 dB during AltAudio (nav/Siri)
 constexpr float kDuckStep = 1.0f / (48000.0f * 0.15f); // 150ms smooth ramp
@@ -72,21 +85,6 @@ size_t best_period(const float* at, int channels, int dir) {
     return best;
 }
 
-// The end of `before` going on for `frames`: at full level for `hold`, then fading as an AAC packet fades in.
-std::vector<float> extend(const std::vector<float>& before, int channels, size_t frames, size_t hold) {
-    const size_t ch = static_cast<size_t>(channels);
-    std::vector<float> out(frames * ch, 0.0f);
-    if (before.size() / ch < kMaxPeriod + kMatchFrames) return out;
-    const float* end = before.data() + before.size();
-    const size_t period = best_period(end, channels, -1);
-    for (size_t i = 0; i < frames; ++i) {
-        const float part = i < hold ? 0.0f : static_cast<float>(i - hold) / static_cast<float>(frames - hold);
-        const float w = std::cos(part * static_cast<float>(M_PI_2));
-        for (size_t c = 0; c < ch; ++c) out[i * ch + c] = w * w * *(end - (period - i % period) * ch + c);
-    }
-    return out;
-}
-
 // `frames` of sound between `before` (its end) and `after` (its beginning): each goes on into the gap, fading.
 std::vector<float> bridge(const std::vector<float>& before, const std::vector<float>& after, int channels, size_t frames) {
     const size_t ch = static_cast<size_t>(channels);
@@ -123,7 +121,14 @@ void AudioMixer::configure_thresholds(ChannelState& ch, int stream_type, const A
                    (fmt.audio_type == "telephony") ||
                    (fmt.audio_type == "speechrecognition") ||
                    (fmt.audio_type == "alert");
-    if (low_lat) {
+    ch.grow_frames = 0;
+    if (low_lat && fmt.codec == AudioCodecKind::Opus) {
+        ch.prime_frames = kWifiVoicePrimeFrames;
+        ch.reprime_frames = kWifiVoiceReprimeFrames;
+        ch.target_frames = kWifiVoiceTargetFrames;
+        ch.max_frames = kWifiVoiceMaxFrames;
+        ch.grow_frames = kWifiVoiceGrowFrames;
+    } else if (low_lat) {
         ch.prime_frames = kVoicePrimeFrames;
         ch.reprime_frames = kVoiceReprimeFrames;
         ch.target_frames = kVoiceTargetFrames;
@@ -174,6 +179,7 @@ void AudioMixer::clear_all() {
         }
     }
     channels_.clear();
+    outro_.clear();
     main_duck_gain_ = 1.0f;
     last_logged_underruns_ = 0;
 }
@@ -195,6 +201,7 @@ void AudioMixer::stream_started(int stream_type, const AudioFormat& fmt) {
     ch.fade_out_rem = 0;
     ch.underruns = 0;
     ch.tail.clear();
+    ch.last_packet.clear();
     ch.packet_frames = 0;
     if (stream_type != 101) last_logged_underruns_ = 0;
     configure_thresholds(ch, stream_type, fmt);
@@ -204,13 +211,24 @@ void AudioMixer::stream_stopped(int stream_type) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = channels_.find(stream_type);
     if (it != channels_.end()) {
-        if (it->second.opus) opus_decoder_destroy(it->second.opus);
+        ChannelState& ch = it->second;
+        if (ch.primed) { // pause, next song: the sound fades instead of breaking off
+            const float gain = stream_type == 101 ? 1.0f : main_duck_gain_;
+            const size_t frames = std::min(kStopFadeFrames, ch.fifo.size() / 2);
+            outro_since_ms_ = now_ms();
+            outro_.resize(std::max(outro_.size(), frames * 2), 0.0f);
+            for (size_t i = 0; i < frames * 2; ++i) {
+                outro_[i] += ch.fifo[i] * gain * (1.0f - static_cast<float>(i / 2) / static_cast<float>(frames));
+            }
+        }
+        if (ch.opus) opus_decoder_destroy(ch.opus);
         channels_.erase(it);
     }
 }
 
 bool AudioMixer::has_active_streams() const {
     std::lock_guard<std::mutex> lk(mu_);
+    if (!outro_.empty()) return true;
     for (const auto& kv : channels_) {
         if (kv.second.active || !kv.second.fifo.empty()) return true;
     }
@@ -219,6 +237,7 @@ bool AudioMixer::has_active_streams() const {
 
 bool AudioMixer::has_primed_audio() const {
     std::lock_guard<std::mutex> lk(mu_);
+    if (channels_.empty()) return !outro_.empty(); // else a new stream decides when there is enough
     for (const auto& kv : channels_) {
         const auto& ch = kv.second;
         if (ch.primed) return true;
@@ -360,20 +379,31 @@ void AudioMixer::push_payload(int stream_type, const AudioFormat& fmt, const uin
             push_interleaved_48k_locked(ch, pcm, static_cast<size_t>(decoded), kOutRate, fmt.channels);
         }
     } else if (fmt.codec == AudioCodecKind::AacLc && ch.aac && ch.aac->ok()) {
-        std::vector<float> pcm;
+        const size_t width = static_cast<size_t>(std::max(1, fmt.channels));
         const size_t gap = static_cast<size_t>(lost) * ch.packet_frames;
         const bool fill = gap > 0 && gap <= static_cast<size_t>(fmt.sample_rate) * kMaxFilledMs / 1000;
-        if (fill) ch.aac->skip();
-        ch.aac->decode(data, len, pcm);
-        if (fill && !pcm.empty()) {
-            // The sound before the gap goes on through the first lost packet and fades out during the next.
-            const size_t width = static_cast<size_t>(fmt.channels);
-            const std::vector<float> on = extend(ch.tail, fmt.channels, 2 * ch.packet_frames, ch.packet_frames);
-            pcm.insert(pcm.begin(), gap * width, 0.0f);
-            for (size_t i = 0; i < std::min(on.size(), pcm.size()); ++i) pcm[i] += on[i];
+        std::vector<float> pcm;
+        const auto fade = [&](float from, float to) {
+            const size_t frames = pcm.size() / width;
+            for (size_t i = 0; i < pcm.size(); ++i) {
+                pcm[i] *= from + (to - from) * static_cast<float>(i / width) / static_cast<float>(frames);
+            }
+        };
+        // The packet before the gap once more, in place of each lost one: the decoder overlaps its packets, so
+        // the sound goes on without a step. After the first one it fades, as a longer repetition is heard.
+        float level = 1.0f;
+        for (int i = 0; fill && i < lost; ++i) {
+            const float next = i == 0 ? 1.0f : std::max(0.0f, level - 0.5f);
+            if (level > 0.0f) ch.aac->decode(ch.last_packet.data(), ch.last_packet.size(), pcm);
+            else pcm.assign(ch.packet_frames * width, 0.0f);
+            fade(level, next);
+            push_decoded_locked(ch, pcm, fmt.sample_rate, fmt.channels, 0);
+            level = next;
         }
+        ch.aac->decode(data, len, pcm);
+        if (level < 1.0f) fade(level, 1.0f);
         push_decoded_locked(ch, pcm, fmt.sample_rate, fmt.channels, 0);
-        if (fill) ch.packet_frames = gap / static_cast<size_t>(lost);
+        ch.last_packet.assign(data, data + len);
     } else if (!std::exchange(ch.undecodable_logged, true)) {
         LOGE(kTag, "no decoder for stream type=%d codec=%d: it stays silent", stream_type,
              static_cast<int>(fmt.codec));
@@ -384,6 +414,8 @@ bool AudioMixer::render_s16le(int16_t* out_s16le, size_t frames) {
     std::lock_guard<std::mutex> lk(mu_);
     bool any_audio = false;
     uint64_t main_underruns_cnt = 0;
+
+    if (now_ms() - outro_since_ms_ > kStopFadeMaxAgeMs) outro_.clear(); // the device was closed meanwhile
 
     // Per-period priming & adaptive clock-drift step calculation
     std::map<int, double> steps;
@@ -482,6 +514,10 @@ bool AudioMixer::render_s16le(int16_t* out_s16le, size_t frames) {
                 ch.out_pos = 0.0;
                 ch.fade_out_rem = kFadeFrames;
                 ++ch.underruns;
+                if (ch.grow_frames > 0 && ch.target_frames < kWifiVoiceMaxTargetFrames) {
+                    ch.target_frames += ch.grow_frames;
+                    ch.reprime_frames += ch.grow_frames;
+                }
             }
 
             if (!got && ch.fade_out_rem > 0) {
@@ -498,6 +534,13 @@ bool AudioMixer::render_s16le(int16_t* out_s16le, size_t frames) {
                 sum_r += r * gain;
                 any_audio = true;
             }
+        }
+
+        if (!outro_.empty()) {
+            sum_l += outro_[0];
+            sum_r += outro_[1];
+            outro_.erase(outro_.begin(), outro_.begin() + 2);
+            any_audio = true;
         }
 
         auto to_s16 = [](float x) -> int16_t {

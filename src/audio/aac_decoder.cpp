@@ -45,10 +45,6 @@ AacDecoder::~AacDecoder() {
     av_frame_free(&frame_);
 }
 
-void AacDecoder::skip() {
-    if (ctx_) avcodec_flush_buffers(ctx_);
-}
-
 size_t AacDecoder::decode(const uint8_t* data, size_t len, std::vector<float>& out) {
     out.clear();
     if (!ctx_ || len == 0) return 0;

@@ -568,6 +568,9 @@ RtspResponse AirPlayServer::handle_setup(const RtspRequest& req) {
                         LOGI(kTag, "SETUP Audio type=%d (%s) codec=%d %dHz/%dch data=%u ctrl=%u mic=%d latency=%dms",
                              stype, atype_lo.c_str(), static_cast<int>(fmt.codec),
                              fmt.sample_rate, fmt.channels, dport, cport, mic_cfg ? 1 : 0, lat_ms);
+                        std::string keys;
+                        for (const auto& kv : entry.dict_val) keys += " " + kv.first;
+                        LOGI(kTag, "audio type=%d asked for with:%s", stype, keys.c_str());
                         // Start car microphone uplink immediately on SETUP (do not wait for downlink audio,
                         // so silent Siri listening / voice dictation receives audio right away!)
                         if (mic_cfg) {

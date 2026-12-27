@@ -534,7 +534,7 @@ void test_audio_mixer_lost_packets() {
         }
         std::printf("[PASS] test_audio_mixer_lost_packets (quietest 10 ms: %.3f, largest step %d)\n", quietest, step);
         CHECK(quietest > 0.2);
-        CHECK(step < 5000);
+        CHECK(step < 3200); // 1.5 times the sound's own
     }
     // Calls: the Opus decoder conceals.
     int err = 0;
@@ -560,6 +560,67 @@ void test_audio_mixer_lost_packets() {
     CHECK(mixer.main_underruns() == 0);
     opus_encoder_destroy(enc);
     std::printf("[PASS] test_audio_mixer_lost_packets (Opus)\n");
+}
+
+// A call while the car scans: the radio is away 2 of every 7 packets' time, what was held back comes at once.
+void test_audio_mixer_call_during_scan() {
+    for (const auto codec : {AudioCodecKind::Opus, AudioCodecKind::Lpcm}) {
+        int err = 0;
+        OpusEncoder* enc = opus_encoder_create(48000, 1, OPUS_APPLICATION_VOIP, &err);
+        CHECK(enc && err == OPUS_OK);
+        AudioMixer mixer;
+        const AudioFormat voice{codec, 48000, 1, 100, "telephony"};
+        mixer.stream_started(100, voice);
+        std::vector<std::vector<uint8_t>> held;
+        std::vector<int16_t> out(960 * 2), pcm(960, 1000);
+        uint8_t packet[2000];
+        bool playing = false;
+        for (int n = 0; n < 1000; ++n) {
+            int len = opus_encode(enc, pcm.data(), 960, packet, sizeof(packet));
+            CHECK(len > 0);
+            if (codec == AudioCodecKind::Lpcm) len = 1920; // any content will do
+            held.emplace_back(packet, packet + len);
+            const bool away = n % 250 > 100 && n % 7 < 4;  // 80 ms at a time
+            if (!away) {
+                for (const auto& p : held) mixer.push_payload(100, voice, p.data(), p.size());
+                held.clear();
+            }
+            if (!playing && !(playing = mixer.has_primed_audio())) continue;
+            if (n > 0) mixer.render_s16le(out.data(), 960);
+        }
+        opus_encoder_destroy(enc);
+        std::printf("       %s: %llu gaps\n", codec == AudioCodecKind::Opus ? "Wi-Fi" : "as before",
+                    static_cast<unsigned long long>(mixer.main_underruns()));
+        if (codec == AudioCodecKind::Opus) CHECK(mixer.main_underruns() <= 1);
+        else CHECK(mixer.main_underruns() > 1); // the small buffer: the test must be able to fail
+    }
+    std::printf("[PASS] test_audio_mixer_call_during_scan\n");
+}
+
+// Pause in the middle of the music: 10 ms of fading, no step to zero, then nothing.
+void test_audio_mixer_stop_fades() {
+    const auto units = aac_tone(48000, 200.0, 100);
+    AudioMixer mixer;
+    const AudioFormat fmt = AudioFormat::from_bits(0x800000, 102, "media");
+    mixer.stream_started(102, fmt);
+    for (const auto& u : units) mixer.push_payload(102, fmt, u.data(), u.size());
+    std::vector<int16_t> out(960 * 2), left;
+    const auto render = [&](int periods) {
+        for (int p = 0; p < periods; ++p) {
+            mixer.render_s16le(out.data(), 960);
+            for (int i = 0; i < 960; ++i) left.push_back(out[i * 2]);
+        }
+    };
+    render(20);
+    mixer.stream_stopped(102);
+    CHECK(mixer.has_active_streams() && mixer.has_primed_audio()); // or nobody would fetch the end
+    render(1);
+    CHECK(!mixer.has_active_streams() && !mixer.has_primed_audio());
+    int step = 0;
+    for (size_t i = 48000 / 5; i < left.size(); ++i) step = std::max(step, std::abs(left[i] - left[i - 1]));
+    CHECK(step < 700); // 200 Hz at half level moves by 430 per sample
+    CHECK(left.back() == 0 && std::abs(left[960 * 20 + 100]) + std::abs(left[960 * 20 + 160]) > 1000);
+    std::printf("[PASS] test_audio_mixer_stop_fades (largest step %d)\n", step);
 }
 
 struct FakeUdp : IUdpSocket {
@@ -648,6 +709,8 @@ int main() {
     test_audio_mixer_aac_over_wifi();
     test_audio_mixer_wifi_restart();
     test_audio_mixer_lost_packets();
+    test_audio_mixer_call_during_scan();
+    test_audio_mixer_stop_fades();
     test_audio_stream_gaps();
     test_rtsp_and_hid();
     test_lwip_ipv6_stack();

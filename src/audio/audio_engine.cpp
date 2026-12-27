@@ -131,6 +131,7 @@ void AudioEngine::playback_loop() {
     uint64_t last_bridge_check_ms = 0;
     uint64_t next_wake_ns = 0;
     bool needs_prefill = true;
+    uint64_t xruns = 0; // since the device was opened
     bool bridge_up = (mode_ == AudioMode::Media1) && is_media1bridge_running();
 
     auto desired_device = [&]() -> std::string {
@@ -148,7 +149,8 @@ void AudioEngine::playback_loop() {
             snd_pcm_drop(pcm);
             snd_pcm_close(pcm);
             pcm = nullptr;
-            LOGI(kTag, "closed ALSA device %s", active_dev.c_str());
+            LOGI(kTag, "closed ALSA device %s, ran empty %llu times", active_dev.c_str(),
+                 static_cast<unsigned long long>(xruns));
             active_dev.clear();
         }
         needs_prefill = true;
@@ -184,6 +186,7 @@ void AudioEngine::playback_loop() {
         al_period_frames = 1920;
         snd_pcm_get_params(pcm, &al_buf_frames, &al_period_frames);
         active_dev = dev;
+        xruns = 0;
         needs_prefill = true;
         LOGI(kTag, "opened ALSA device %s (48000Hz 2ch S16_LE, buf=%lu period=%lu, media1bridge=%d)",
              active_dev.c_str(),
@@ -200,6 +203,7 @@ void AudioEngine::playback_loop() {
         snd_pcm_sframes_t written = snd_pcm_writei(pcm, buf.data(), kPeriodFrames);
         if (written < 0) {
             int err = static_cast<int>(written);
+            ++xruns;
             written = snd_pcm_recover(pcm, err, 1);
             if (written < 0) {
                 LOGW(kTag, "ALSA write error (%s), reopening %s",
@@ -251,9 +255,9 @@ void AudioEngine::playback_loop() {
         bool has_streams = mixer_.has_active_streams();
         if (!has_streams) {
             if (idle_since_ms == 0) idle_since_ms = now;
-            // After 80ms idle (e.g. TEARDOWN when switching to phone speaker), drop/prepare ALSA
-            // immediately so stale samples are flushed and the next SETUP starts with a clean prefill.
-            if (pcm && !needs_prefill && (now - idle_since_ms >= 80)) {
+            // The sound has faded out in what the sound card still holds (160ms). Cutting that off would be
+            // heard as a click, so drop/prepare only afterwards: the next SETUP starts with a clean prefill.
+            if (pcm && !needs_prefill && (now - idle_since_ms >= 250)) {
                 snd_pcm_drop(pcm);
                 snd_pcm_prepare(pcm);
                 needs_prefill = true;
@@ -415,6 +419,8 @@ void AudioEngine::mic_loop(MicUplinkConfig cfg) {
     const size_t cap_frames = static_cast<size_t>(48000 * cfg.frame_ms / 1000);
     std::vector<int16_t> cap_buf(cap_frames);
     uint8_t opus_out[1024];
+    uint64_t last_read_ms = now_ms(), longest_read_ms = 0;
+    bool first_read = true;
 
     while (!mic_stop_.load() && !stop_.load()) {
         snd_pcm_sframes_t got = snd_pcm_readi(cap, cap_buf.data(), cap_frames);
@@ -454,6 +460,12 @@ void AudioEngine::mic_loop(MicUplinkConfig cfg) {
             mic_square_sum_ += sum;
             mic_square_n_ += static_cast<uint64_t>(got);
         }
+        {
+            const uint64_t t = now_ms();
+            if (!first_read) longest_read_ms = std::max(longest_read_ms, t - last_read_ms);
+            first_read = false;
+            last_read_ms = t;
+        }
         if (got != static_cast<snd_pcm_sframes_t>(cap_frames)) continue;
 
         if (cfg.codec == AudioCodecKind::Opus && enc) {
@@ -480,10 +492,10 @@ void AudioEngine::mic_loop(MicUplinkConfig cfg) {
     snd_pcm_drop(cap);
     snd_pcm_close(cap);
     std::lock_guard<std::mutex> lk(mic_stats_mu_);
-    LOGI(kTag, "closed on-demand mic app_in_voice: %llu ms, %llu frames, %llu packets, %llu read errors, peak %d of 32768",
+    LOGI(kTag, "closed on-demand mic app_in_voice: %llu ms, %llu frames, %llu packets, %llu read errors, longest wait %llu ms, peak %d of 32768",
          static_cast<unsigned long long>(now_ms() - mic_since_), static_cast<unsigned long long>(mic_stats_.frames),
          static_cast<unsigned long long>(mic_stats_.packets), static_cast<unsigned long long>(mic_stats_.errors),
-         mic_stats_.peak);
+         static_cast<unsigned long long>(longest_read_ms), mic_stats_.peak);
 }
 
 } // namespace carplay

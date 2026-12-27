@@ -2,6 +2,7 @@
 #include "airplay/hap_crypto.h"
 #include "common/log.h"
 
+#include <algorithm>
 #include <cstring>
 #include <utility>
 
@@ -14,6 +15,7 @@ constexpr size_t kTagLen = 16;
 constexpr size_t kNonceLen = 8;
 constexpr int kMaxLatePackets = 8;           // more in a row: the phone counts from another number now
 constexpr uint64_t kLostLogIntervalMs = 10000;
+constexpr uint64_t kLongWaitMs = 60;
 } // namespace
 
 AudioFormat AudioFormat::from_bits(uint64_t bits, int stream_type, const std::string& audio_type) {
@@ -70,12 +72,19 @@ std::pair<uint16_t, uint16_t> AudioStream::open(StartedCb on_started, PayloadCb 
     late_ = 0;
     logged_lost_ = 0;
     last_lost_log_ms_ = 0;
+    last_rx_ms_ = 0;
+    longest_wait_ms_ = 0;
+    long_waits_ = 0;
 
     data_sock_ = stack_.bind_udp(0, [this](const Ip6Endpoint& from, const uint8_t* data, size_t len) {
         on_data_udp(from, data, len);
     });
-    ctrl_sock_ = stack_.bind_udp(0, [](const Ip6Endpoint&, const uint8_t*, size_t) {
-        // Consume RTCP control datagrams
+    ctrl_sock_ = stack_.bind_udp(0, [this, seen = 0](const Ip6Endpoint&, const uint8_t* data, size_t len) mutable {
+        // Not used. Which ones the phone sends decides whether it could repeat lost packets.
+        if (len >= 2 && seen < 3) {
+            ++seen;
+            LOGI(kTag, "audio type=%d control packet: type %d, %zu bytes", fmt_.stream_type, data[1] & 0x7f, len);
+        }
     });
     if (!data_sock_ || !ctrl_sock_) {
         close();
@@ -85,10 +94,12 @@ std::pair<uint16_t, uint16_t> AudioStream::open(StartedCb on_started, PayloadCb 
 }
 
 void AudioStream::close() {
-    if (data_sock_ && rx_lost_ + rx_err_ > 0) {
-        LOGW(kTag, "audio type=%d ended: %llu packets, %llu lost, %llu not decrypted", fmt_.stream_type,
+    if (data_sock_ && rx_ok_ > 0) {
+        LOGI(kTag, "audio type=%d ended: %llu packets, %llu lost, %llu not decrypted, longest wait %llu ms, %llu waits over 60 ms",
+             fmt_.stream_type,
              static_cast<unsigned long long>(rx_ok_), static_cast<unsigned long long>(rx_lost_),
-             static_cast<unsigned long long>(rx_err_));
+             static_cast<unsigned long long>(rx_err_), static_cast<unsigned long long>(longest_wait_ms_),
+             static_cast<unsigned long long>(long_waits_));
     }
     if (data_sock_) { data_sock_->close_now(); data_sock_.reset(); }
     if (ctrl_sock_) { ctrl_sock_->close_now(); ctrl_sock_.reset(); }
@@ -126,6 +137,12 @@ void AudioStream::on_data_udp(const Ip6Endpoint&, const uint8_t* wire, size_t le
         }
         return;
     }
+    const uint64_t now = now_ms();
+    if (last_rx_ms_ != 0) {
+        longest_wait_ms_ = std::max(longest_wait_ms_, now - last_rx_ms_);
+        if (now - last_rx_ms_ > kLongWaitMs) ++long_waits_;
+    }
+    last_rx_ms_ = now;
     if (++rx_ok_ <= 2) {
         LOGI(kTag, "audio type=%d (%s) pkt=%llu payload=%zuB rate=%d ch=%d",
              fmt_.stream_type, fmt_.audio_type.c_str(),

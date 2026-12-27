@@ -58,6 +58,7 @@ private:
         size_t reprime_frames = 4320;
         size_t target_frames = 3840;
         size_t max_frames = 24000;
+        size_t grow_frames = 0;     // added to the target after every underrun
         bool active = false;
         bool primed = false;        // true once jitter buffer reaches prebuffer threshold
         uint32_t primed_periods = 0;
@@ -66,6 +67,7 @@ private:
         uint64_t underruns = 0;
         std::vector<float> tail;    // the last decoded sound, before resampling
         size_t packet_frames = 0;   // of the last packet
+        std::vector<uint8_t> last_packet; // AAC
     };
 
     static void open_decoder(ChannelState& ch, const AudioFormat& fmt);
@@ -76,6 +78,8 @@ private:
 
     mutable std::mutex mu_;
     std::map<int, ChannelState> channels_;
+    std::deque<float> outro_; // the faded end of a stopped stream, interleaved
+    uint64_t outro_since_ms_ = 0;
     float main_duck_gain_ = 1.0f;
     uint64_t last_underrun_log_ms_ = 0;
     uint64_t last_logged_underruns_ = 0;

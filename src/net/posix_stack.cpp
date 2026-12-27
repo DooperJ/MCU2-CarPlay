@@ -398,6 +398,13 @@ std::shared_ptr<ITcpServer> PosixNetStack::listen_tcp(uint16_t port, ITcpServer:
 std::shared_ptr<IUdpSocket> PosixNetStack::bind_udp(uint16_t port, IUdpSocket::RecvCb on_recv) {
     const int fd = bind_socket(SOCK_DGRAM, port);
     if (fd < 0) return nullptr;
+    // The microphone and the clock: ahead of everything else on the radio (DSCP EF, 802.11 voice queue).
+    // IP_TOS changes the priority as well, so it comes first.
+    const int tos = 0xb8, prio = 6;
+    if (::setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos)) != 0 ||
+        ::setsockopt(fd, SOL_SOCKET, SO_PRIORITY, &prio, sizeof(prio)) != 0) {
+        LOGD(kTag, "no radio priority for UDP: %s", std::strerror(errno));
+    }
     auto sock = std::make_shared<PosixUdpSocket>();
     sock->stack_ = this;
     sock->fd_ = fd;

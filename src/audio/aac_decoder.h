@@ -20,9 +20,6 @@ public:
     AacDecoder& operator=(const AacDecoder&) = delete;
 
     bool ok() const { return ctx_ != nullptr; }
-    // After a lost packet: forgets its predecessor, which would otherwise be mixed into the next one.
-    // The next packet then fades in over its whole length.
-    void skip();
     // Returns the number of frames decoded into `out` (replaced), 0 if there are none.
     size_t decode(const uint8_t* data, size_t len, std::vector<float>& out);
 
