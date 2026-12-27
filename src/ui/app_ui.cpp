@@ -1,4 +1,6 @@
 #include "ui/app_ui.h"
+
+#include "ui/theme.h"
 #include "common/display_layout.h"
 #include "common/log.h"
 
@@ -24,18 +26,7 @@ constexpr uint64_t kResizeSettleMs = 120;
 constexpr float kOpenMs = 240, kCloseMs = 200;
 constexpr float kDragSlop = 14;
 
-constexpr Color kText = rgb(0xF4F5F8);
-constexpr Color kTextDim = rgb(0x9BA1AE);
-constexpr Color kAccent = rgb(0x9A7BFF);
-constexpr Color kAccentFrom = rgb(0x8F63FF);
-constexpr Color kAccentTo = rgb(0x5E3BE8);
-constexpr Color kAmber = rgb(0xF5B041);
-constexpr Color kRed = rgb(0xF0565B);
-constexpr Color kPanel = rgb(0x1A1C25);
-constexpr Color kTile = rgb(0x282B37);
-constexpr Color kTilePressed = rgb(0x353949);
-constexpr Color kTileInset = rgb(0x1E202B);
-constexpr Color kLine = rgb(0xFFFFFF, 0.08f);
+using namespace theme;
 
 std::string car_name(const WirelessStatus& s) { return s.car_name.empty() ? "Tesla Model 3" : s.car_name; }
 
@@ -939,14 +930,14 @@ std::vector<AppUi::HitBox> AppUi::draw_page(const PageView& v, std::vector<Dot>&
         ty = oy + pic_h + gap;
     }
 
-    c.backdrop(rgb(0x171923), rgb(0x0C0D13), ox + pic_w / 2, oy + pic_h / 2,
+    c.backdrop(kBackTop, kBackBottom, ox + pic_w / 2, oy + pic_h / 2,
                std::max(pic_w, pic_h) * 0.95f, Color{accent.r, accent.g, accent.b, 0.20f});
 
     // Phone -- cable -- car screen, in a 520x240 design box.
     const auto X = [&](float x) { return ox + x * k; };
     const auto Y = [&](float y) { return oy + y * k; };
     const auto R = [&](float x, float y, float rw, float rh) { return RectF{X(x), Y(y), rw * k, rh * k}; };
-    const Color frame = rgb(0xC6CAD6), idle = rgb(0x6A7080), glass = rgb(0x0D0F16);
+    const Color frame = kFrame, idle = rgb(0x6A7080), glass = kGlass;
 
     c.round_rect(R(0, 0, 118, 240), 26 * k, glass);
     c.round_rect_stroke(R(0, 0, 118, 240), 26 * k, 4 * k, frame);
@@ -1028,12 +1019,12 @@ std::vector<AppUi::HitBox> AppUi::draw_page(const PageView& v, std::vector<Dot>&
         const float bw2 = action2.empty() ? 0 : font_.measure(action2, fs) + bh * 1.1f, between = action2.empty() ? 0 : 20 * s;
         const RectF b{wide ? tx : tx - (bw + between + bw2) / 2, y + 34 * s, bw, bh};
         if (action_index == 1) c.round_rect(b, bh / 2, kAccentFrom, kAccentTo);
-        else c.round_rect(b, bh / 2, rgb(0x262935));
+        else c.round_rect(b, bh / 2, kButton);
         c.text(font_, action, b.cx(), b.cy() + fs * 0.36f, fs, kText, false, Canvas::Align::Center);
         buttons.push_back({b, action_id, action_id == Hit::PairWireless ? action_index : 0, false});
         if (!action2.empty()) {
             const RectF b2{b.right() + between, b.y, bw2, bh};
-            c.round_rect(b2, bh / 2, rgb(0x262935));
+            c.round_rect(b2, bh / 2, kButton);
             c.text(font_, action2, b2.cx(), b2.cy() + fs * 0.36f, fs, kText, false, Canvas::Align::Center);
             buttons.push_back({b2, action2_id, action2_id == Hit::PairWireless ? 1 : 0, false});
         }
@@ -1041,7 +1032,7 @@ std::vector<AppUi::HitBox> AppUi::draw_page(const PageView& v, std::vector<Dot>&
     const float icon = fs, pad = bh * 0.42f, gap = fs * 0.5f;
     const float bw = pad * 2 + icon + gap + font_.measure("设置", fs);
     const RectF btn{w - bw - 32 * s, 32 * s, bw, bh};
-    const Color fill = rgb(0x262935);
+    const Color fill = kButton;
     c.round_rect(btn, bh / 2, fill);
     c.round_rect_stroke(btn, bh / 2, 1.5f, kText.alpha(0.10f));
     draw_sliders_icon(c, btn.x + pad + icon / 2, btn.cy(), icon, kText, fill);
@@ -1172,7 +1163,7 @@ AppUi::PanelLayout AppUi::draw_panel(const PanelView& v) {
         if (guide) c.round_rect_stroke(r, 18 * u, 2.5f * u, kAccent);
         const bool down = pressed(Hit::PairWireless, pairing ? 0 : 1);
         if (!pairing && v.guide_open) c.round_rect(b, b.h / 2, down ? kAccentTo : kAccentFrom, kAccentTo);
-        else c.round_rect(b, b.h / 2, down ? rgb(0x4A4F62) : rgb(0x3A3E4E));
+        else c.round_rect(b, b.h / 2, down ? kRaisedPressed : kRaised);
         c.text(font_, pairing ? "取消" : v.guide_open ? "开始" : "添加", b.cx(), b.cy() + 8 * u, 22 * u, kText, false,
                Canvas::Align::Center);
         hits.push_back({{b.x - 12 * u, r.y, b.w + 28 * u, 72 * u}, Hit::PairWireless, pairing ? 0 : 1, true});
@@ -1287,7 +1278,7 @@ AppUi::PanelLayout AppUi::draw_panel(const PanelView& v) {
             for (size_t k = 0; k < buttons.size(); ++k) {
                 const RectF b{r.x + 22 * u + k * (bw + gap), ly, bw, button_h};
                 const bool confirm = v.confirm == buttons[k].id;
-                c.round_rect(b, 16 * u, confirm ? kRed : pressed(buttons[k].id, index) ? rgb(0x4A4F62) : rgb(0x3A3E4E));
+                c.round_rect(b, 16 * u, confirm ? kRed : pressed(buttons[k].id, index) ? kRaisedPressed : kRaised);
                 c.text(font_, confirm ? "确认忘记" : buttons[k].label, b.cx(), b.cy() + 8 * u, 21 * u, kText, false,
                        Canvas::Align::Center);
                 hits.push_back({b, buttons[k].id, index, true});
