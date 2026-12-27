@@ -236,14 +236,20 @@ bool AppUi::wants_touch() const {
 
 bool AppUi::on_note(const HidTouchContact& c) const {
     std::lock_guard<std::mutex> lk(mu_);
-    if (note_rect_.w <= 0 || win_w_ <= 0) return false;
+    if (win_w_ <= 0) return false;
     const PixelSize va = view_area_size(view_area_for_window(win_w_, win_h_));
-    return note_rect_.contains(c.x * static_cast<float>(win_w_) / va.w, c.y * static_cast<float>(win_h_) / va.h);
+    const float x = c.x * static_cast<float>(win_w_) / va.w;
+    const float y = c.y * static_cast<float>(win_h_) / va.h;
+    if (note_rect_.w > 0 && note_rect_.contains(x, y)) return true;
+    return quick_rect_.w > 0 && quick_rect_.contains(x, y);
 }
 
 bool AppUi::has_alert(uint64_t now) const {
     std::lock_guard<std::mutex> lk(mu_);
-    return (!alert_.empty() && now < alert_until_) || shows_note_locked(now);
+    if ((!alert_.empty() && now < alert_until_) || shows_note_locked(now)) return true;
+    // Keep the render loop responsive around the fullscreen shortcut's reveal/hide
+    // transitions, even when a finger tap did not produce a new CarPlay video frame.
+    return quick_full_video_ && (quick_visible_ || now < quick_until_ + 250);
 }
 
 AppUi::Page AppUi::current_page_locked(uint64_t now) const {
@@ -299,8 +305,10 @@ std::string AppUi::hint_locked(uint64_t now) const {
 const AppUi::HitBox* AppUi::find_hit_locked(float x, float y) const {
     static const HitBox kOutside{{}, Hit::Done, 1, false};
     static const HitBox kNote{{}, Hit::CloseNote, 0, false};
+    static const HitBox kQuickCard{{}, Hit::QuickCard, 0, false};
     if (!panel_open_) {
         if (note_rect_.w > 0 && note_rect_.contains(x, y)) return &kNote;
+        if (quick_rect_.w > 0 && quick_rect_.contains(x, y)) return &kQuickCard;
         if (page_visible_) for (const auto& h : page_hits_) if (h.rect.contains(x, y)) return &h;
         return nullptr;
     }
@@ -387,6 +395,18 @@ void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
                 break;
             case Hit::Done: close_locked(); break;
             case Hit::CloseNote: slow_wifi_closed_ = slow_wifi_; break;
+            case Hit::QuickCard:
+                if (now < quick_until_) {
+                    if (saved_.fullscreen) {
+                        apply_settings = saved_;
+                        apply_settings.fullscreen = false;
+                        todo = Todo::Apply;
+                    }
+                } else {
+                    // Hidden shortcut: the first tap on its bottom-right corner reveals it.
+                    quick_until_ = now + 4000;
+                }
+                break;
             case Hit::Connection:
                 draft_.connection = index == 1 ? ConnectionMode::PreferWired : ConnectionMode::WiredOnly;
                 break;
@@ -408,6 +428,7 @@ void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
                 todo = Todo::Connect;
                 break;
             case Hit::Size: draft_.size_level = index; break;
+            case Hit::Layout: draft_.fullscreen = (index == 1); break;
             case Hit::Fps: draft_.fps = index; break;
             case Hit::Codec: draft_.hevc = index == 1; break;
             case Hit::ToggleAdvanced:
@@ -552,14 +573,22 @@ AppUi::Frame AppUi::prepare(int win_w, int win_h, bool has_video, uint64_t now) 
     }
     const bool settled = now - size_since_ >= kResizeSettleMs;
 
-    const float margin = std::clamp(win_h * 0.02f, 10.0f, 24.0f);
+    // A maximized Tesla app window is 1920x1200, but the top 60 px status bar and
+    // bottom 100 px controls bar overlay it. Keep the settings drawer fully inside
+    // the usable 1920x1040 area so its footer and Apply button stay tappable.
+    const bool full_frame = win_w >= 1800 && win_h >= 1160;
+    const float top_inset = full_frame ? 60.0f : 0.0f;
+    const float bottom_inset = full_frame ? 100.0f : 0.0f;
+    const float usable_h = std::max(1.0f, static_cast<float>(win_h) - top_inset - bottom_inset);
+    const float margin = std::clamp(usable_h * 0.02f, 10.0f, 24.0f);
     const int panel_w = static_cast<int>(std::min(std::clamp(win_w * 0.42f, 480.0f, 560.0f),
                                                   win_w - 2 * margin));
-    const int panel_h = static_cast<int>(win_h - 2 * margin);
+    const int panel_h = static_cast<int>(usable_h - 2 * margin);
 
     PageView page;
     PanelView panel;
     bool panel_open = false;
+    bool quick_visible = false;
     std::string alert;
     bool note = false;
     RectF pressed_button;
@@ -576,6 +605,12 @@ AppUi::Frame AppUi::prepare(int win_w, int win_h, bool has_video, uint64_t now) 
             }
         }
         panel_open = panel_open_;
+        const bool full_video = has_video && !panel_open && win_w >= 1800 && win_h >= 1160;
+        if (full_video != quick_full_video_) {
+            quick_full_video_ = full_video;
+            if (full_video) quick_until_ = now + 4000; // briefly introduce the shortcut on entering fullscreen
+        }
+        quick_visible = full_video && now < quick_until_;
         page.w = win_w;
         page.h = win_h;
         page.page = current_page_locked(now);
@@ -612,7 +647,7 @@ AppUi::Frame AppUi::prepare(int win_w, int win_h, bool has_video, uint64_t now) 
             out.alert_changed = true;
         }
         out.alert = &alert_canvas_;
-        out.alert_rect = {std::round((win_w - alert_canvas_.width()) / 2.0f), std::round(margin * 1.5f),
+        out.alert_rect = {std::round((win_w - alert_canvas_.width()) / 2.0f), std::round(top_inset + margin * 1.5f),
                           static_cast<float>(alert_canvas_.width()), static_cast<float>(alert_canvas_.height())};
     } else if (!drawn_alert_.empty()) {
         drawn_alert_.clear();
@@ -621,6 +656,44 @@ AppUi::Frame AppUi::prepare(int win_w, int win_h, bool has_video, uint64_t now) 
     {
         std::lock_guard<std::mutex> lk(mu_);
         note_rect_ = note ? out.alert_rect : RectF{};
+    }
+
+    // While CarPlay is playing fullscreen, a small pill near the bottom-right switches
+    // the saved mode back to the card. It auto-hides after 4s; tapping the same corner
+    // reveals it again without affecting the CarPlay picture.
+    const bool full_video = has_video && !panel_open && win_w >= 1800 && win_h >= 1160;
+    RectF quick_rect{};
+    if (full_video) {
+        constexpr int bw = 132, bh = 60;
+        const int right = win_w - 100; // shifted left toward the reachable center of the cabin
+        const int bottom = win_h - 16; // same horizontal band as the CarPlay dock, right-aligned
+        quick_rect = {static_cast<float>(right - bw), static_cast<float>(bottom - bh),
+                      static_cast<float>(bw), static_cast<float>(bh)};
+        if (!quick_drawn_ || quick_canvas_w_ != bw || quick_canvas_h_ != bh) {
+            quick_canvas_.resize(bw, bh);
+            Canvas& c = quick_canvas_;
+            c.reset_clip();
+            c.clear();
+            c.round_rect({0, 0, static_cast<float>(bw), static_cast<float>(bh)}, bh / 2.0f, kPanel.alpha(0.88f));
+            c.round_rect_stroke({1, 1, bw - 2.0f, bh - 2.0f}, (bh - 2.0f) / 2.0f, 1.5f, kText.alpha(0.26f));
+            // Two overlapping rounded cards as the shortcut icon, sized like a dock item.
+            c.round_rect_stroke({14, 16, 26, 20}, 5, 2.2f, kText.alpha(0.90f));
+            c.round_rect({21, 22, 26, 20}, 5, kAccent);
+            c.text(font_, "卡片", 58, 38, 22, kText, true);
+            quick_drawn_ = true;
+            quick_canvas_w_ = bw;
+            quick_canvas_h_ = bh;
+            out.quick_changed = true;
+        }
+        if (quick_visible) {
+            out.quick = &quick_canvas_;
+            out.quick_rect = quick_rect;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        quick_rect_ = quick_rect;
+        quick_visible_ = quick_visible;
     }
 
     if (!has_video) {
@@ -687,7 +760,7 @@ AppUi::Frame AppUi::prepare(int win_w, int win_h, bool has_video, uint64_t now) 
     const float e = ease_out(panel_pos_);
     out.dim = 0.45f * e;
     out.panel = &panel_canvas_;
-    out.panel_rect = {std::round(win_w - (panel_canvas_.width() + margin) * e), std::round(margin),
+    out.panel_rect = {std::round(win_w - (panel_canvas_.width() + margin) * e), std::round(top_inset + margin),
                       static_cast<float>(panel_canvas_.width()), static_cast<float>(panel_canvas_.height())};
     std::lock_guard<std::mutex> lk(mu_);
     panel_rect_ = out.panel_rect;
@@ -1207,6 +1280,11 @@ AppUi::PanelLayout AppUi::draw_panel(const PanelView& v) {
         }
         y += (112 + 24) * u;
     }
+
+    section("显示模式");
+    pair(pad, inner, false, Hit::Layout, {1, 0}, v.draft.fullscreen,
+         {"全屏", "卡片"}, {"最大化显示", "右侧卡片"});
+    y += 24 * u;
 
     const auto fold_card = [&](const char* title, bool open, float open_h, const std::string& summary,
                                const Color& summary_color, Hit id) {

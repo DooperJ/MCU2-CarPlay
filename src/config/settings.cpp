@@ -60,6 +60,9 @@ Settings load_settings(const std::string& path) {
             if (v == 30 || v == 60) s.fps = v;
         } else if (key == "codec") {
             s.hevc = (val == "h265");
+        } else if (key == "fullscreen") {
+            if (val == "on" || val == "1" || val == "true") s.fullscreen = true;
+            else if (val == "off" || val == "0" || val == "false") s.fullscreen = false;
         } else if (key == "connection") {
             if (val == "auto") s.connection = ConnectionMode::PreferWired;
             else if (val == "wired") s.connection = ConnectionMode::WiredOnly;
@@ -80,6 +83,7 @@ bool save_settings(const std::string& path, const Settings& s) {
     out += "display_level=" + std::to_string(s.size_level) + "\n";
     out += "fps=" + std::to_string(s.fps) + "\n";
     out += std::string("codec=") + (s.hevc ? "h265" : "h264") + "\n";
+    out += std::string("fullscreen=") + (s.fullscreen ? "on" : "off") + "\n";
     out += std::string("bg_render=") + (s.bg_render ? "on" : "off") + "\n";
     out += std::string("media_panel=") + (s.media_panel ? "on" : "off") + "\n";
     return write_file_atomic(path, out);

@@ -6,7 +6,7 @@
 namespace carplay {
 
 constexpr int kCanvasWidth = 1920;
-constexpr int kCanvasHeight = 1040; // exact multiple of 16 for H.264/HEVC (full height below 60px status bar)
+constexpr int kCanvasHeight = 1200; // full Tesla display (16:10); system bars overlay the edges
 
 struct PixelSize {
     int w = 0;
@@ -15,14 +15,14 @@ struct PixelSize {
 
 enum ViewAreaIndex {
     kViewAreaCard = 0,       // Tesla card without top bar (1180x1040+740+60)
-    kViewAreaMaximized = 1,  // Tesla maximized (1920x1040+0+60)
+    kViewAreaMaximized = 1,  // Full 1920x1200 window behind Tesla's top/bottom bars
     kViewAreaCardTopbar = 2, // Fallback card if the 60px top bar is present (1180x980+740+120)
 };
 
 constexpr int kViewAreaCount = 3;
 constexpr PixelSize kViewAreas[kViewAreaCount] = {
-    {1180, kCanvasHeight},
-    {kCanvasWidth, kCanvasHeight},
+    {1180, 1040},
+    {kCanvasWidth, 1200},
     {1180, 980},
 };
 

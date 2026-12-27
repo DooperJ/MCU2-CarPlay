@@ -157,7 +157,7 @@ void test_display_layout_and_info() {
     CHECK(view_area_for_window(1180, 1040) == kViewAreaCard);
     CHECK(view_area_for_window(1920, 1040) == kViewAreaMaximized);
     CHECK(view_area_for_window(1180, 980) == kViewAreaCardTopbar);
-    const int widths[] = {280, 330, 420, 570, 750}, heights[] = {152, 179, 228, 309, 406};
+    const int widths[] = {280, 330, 420, 570, 750}, heights[] = {175, 206, 263, 356, 469};
     for (int l = 1; l <= kDisplaySizeLevels; ++l) {
         CHECK(display_size_mm(l).w == widths[l - 1] && display_size_mm(l).h == heights[l - 1]);
     }
@@ -171,8 +171,8 @@ void test_display_layout_and_info() {
     AirPlayServer plain(stack, mfi, store, cfg, {});
     PlistValue info = plain.build_info_plist();
     const PlistValue* disp = &info.get("displays")->array_val[0];
-    CHECK(disp->get("widthPixels")->as_int() == 1920 && disp->get("heightPixels")->as_int() == 1040);
-    CHECK(disp->get("widthPhysical")->as_int() == 420 && disp->get("heightPhysical")->as_int() == 228);
+    CHECK(disp->get("widthPixels")->as_int() == 1920 && disp->get("heightPixels")->as_int() == 1200);
+    CHECK(disp->get("widthPhysical")->as_int() == 420 && disp->get("heightPhysical")->as_int() == 263);
     CHECK(disp->get("maxFPS")->as_int() == 60);
     CHECK(disp->get("viewAreas")->array_val.size() == 3);
     CHECK(disp->get("viewAreas")->array_val[2].get("heightPixels")->as_int() == 980);

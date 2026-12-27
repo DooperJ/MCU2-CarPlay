@@ -16,9 +16,9 @@
         "allowInDrive": true,
         "allowedWithBaseConnectivity": true,
         "audioChannelName": "carplay",
-        "canMaximizeAppWindow": false,
+        "canMaximizeAppWindow": true,
         "showAppWindowTopBar": false,
-        "appWindowDefaultOpensToMaximized": false,
+        "appWindowDefaultOpensToMaximized": true,
         "verticalOffsetForTopAppWindowBar": 0,
         "zoom": {
             "default": 0.0

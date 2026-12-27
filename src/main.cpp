@@ -25,7 +25,11 @@
 #include <atomic>
 #include <cmath>
 #include <csignal>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -42,6 +46,48 @@ std::atomic<bool> g_stop{false};
 void on_signal(int sig) {
     (void)sig;
     g_stop.store(true);
+}
+
+bool replace_json_bool(std::string& text, const char* key, bool value) {
+    const std::string quoted = std::string("\"") + key + "\"";
+    const size_t pos = text.find(quoted);
+    if (pos == std::string::npos) return false;
+    const size_t colon = text.find(':', pos + quoted.size());
+    if (colon == std::string::npos) return false;
+    const size_t at = text.find_first_not_of(" \t\r\n", colon + 1);
+    if (at == std::string::npos) return false;
+    if (text.compare(at, 4, "true") == 0) {
+        text.replace(at, 4, value ? "true" : "false");
+        return true;
+    }
+    if (text.compare(at, 5, "false") == 0) {
+        text.replace(at, 5, value ? "true" : "false");
+        return true;
+    }
+    return false;
+}
+
+// Keep Tesla's default-open mode in sync with the saved user preference, so launching
+// CarPlay never flashes fullscreen -> card (or card -> fullscreen) before settling.
+void set_webapp_default_maximized(const std::string& path, bool fullscreen) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return;
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    if (!replace_json_bool(text, "appWindowDefaultOpensToMaximized", fullscreen)) return;
+    const std::string tmp = path + ".layout.tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+        if (!out) {
+            out.close();
+            ::unlink(tmp.c_str());
+            return;
+        }
+    }
+    ::chmod(tmp.c_str(), 0644);
+    if (::rename(tmp.c_str(), path.c_str()) != 0) ::unlink(tmp.c_str());
 }
 
 void print_usage(const char* argv0) {
@@ -140,13 +186,38 @@ int main(int argc, char** argv) {
         settings.connection = wireless_override == 1 ? ConnectionMode::PreferWired : ConnectionMode::WiredOnly;
     }
     PhoneBook phone_book(state_dir);
+    std::mutex layout_mu;
+
+    // Ask Tesla's window manager to show CarPlay as a maximized window or a right-side card.
+    // The waiting-page settings may be changed before the app window exists, so callers retry
+    // through the renderer's visible callback once CarPlay is actually on screen.
+    auto apply_window_layout = [&](bool fullscreen) {
+        std::lock_guard<std::mutex> lk(layout_mu);
+        const std::string cmd =
+            std::string("timeout 3 /usr/bin/dbus-send --system --type=method_call --print-reply --reply-timeout=2000 "
+                        "--dest=com.tesla.CenterDisplayDbus /CenterDisplayDbus "
+                        "com.tesla.CenterDisplayDbus.maximizeAppWindow string:CarPlay boolean:") +
+            (fullscreen ? "true" : "false") + " >/dev/null 2>&1";
+        const int rc = std::system(cmd.c_str());
+        LOGI(kTag, "display mode request: fullscreen=%d (dbus rc=%d)", fullscreen ? 1 : 0, rc);
+    };
+
+    // Keep the app manifest's default-open mode in sync with the saved layout, both in the
+    // persistent package and in the currently mounted runtime copy.
+    const size_t state_slash = state_dir.find_last_of('/');
+    const std::string app_base = state_slash == std::string::npos ? std::string(".") : state_dir.substr(0, state_slash);
+    auto sync_webapp_layout_default = [&](bool fullscreen) {
+        set_webapp_default_maximized(app_base + "/webapp/tesla.carplay/webapp.json", fullscreen);
+        set_webapp_default_maximized("/run/thirdparty/carplay/web-apps/tesla.carplay/webapp.json", fullscreen);
+    };
+    sync_webapp_layout_default(settings.fullscreen);
 
     LOGI(kTag, "carplayd " CARPLAY_VERSION);
-    LOGI(kTag, "Starting carplayd (audio=%s wireless=%d size=%d fps=%d hevc=%d bg_render=%d media_panel=%d mic=%d panel=%d headless=%d)",
+    LOGI(kTag, "Starting carplayd (audio=%s wireless=%d size=%d fps=%d hevc=%d fullscreen=%d bg_render=%d media_panel=%d mic=%d panel=%d headless=%d)",
          audio_mode == AudioMode::Media1 ? "media1" : "media0",
          settings.connection == ConnectionMode::PreferWired ? 1 : 0,
          settings.size_level, settings.fps, settings.hevc ? 1 : 0,
-         settings.bg_render ? 1 : 0, settings.media_panel ? 1 : 0,
+         settings.fullscreen ? 1 : 0, settings.bg_render ? 1 : 0, settings.media_panel ? 1 : 0,
          use_mic ? 1 : 0, use_media_panel ? 1 : 0, headless ? 1 : 0);
 
     // 1. Load Offline MFi 3.0 credentials
@@ -211,18 +282,25 @@ int main(int argc, char** argv) {
         actions.apply = [&](const Settings& s) {
             if (!save_settings(settings_path, s)) return ApplyResult::Failed;
             bool need_reconnect = false;
+            bool layout_changed = false;
             {
                 std::lock_guard<std::mutex> lk(settings_mu);
                 need_reconnect = s.needs_reconnect(settings);
+                layout_changed = s.fullscreen != settings.fullscreen;
                 settings = s;
             }
             if (renderer) renderer->set_bg_render(s.bg_render);
             if (media_panel) media_panel->set_enabled(s.media_panel);
             arbiter.set_wireless_enabled(s.connection == ConnectionMode::PreferWired);
-            LOGI(kTag, "settings saved: wireless=%d size=%d fps=%d hevc=%d bg_render=%d media_panel=%d (reconnect=%d)",
+            if (layout_changed) {
+                apply_window_layout(s.fullscreen);
+                sync_webapp_layout_default(s.fullscreen);
+            }
+            LOGI(kTag, "settings saved: wireless=%d size=%d fps=%d hevc=%d fullscreen=%d bg_render=%d media_panel=%d (reconnect=%d layout_changed=%d)",
                  s.connection == ConnectionMode::PreferWired ? 1 : 0,
-                 s.size_level, s.fps, s.hevc ? 1 : 0, s.bg_render ? 1 : 0, s.media_panel ? 1 : 0,
-                 need_reconnect ? 1 : 0);
+                 s.size_level, s.fps, s.hevc ? 1 : 0, s.fullscreen ? 1 : 0,
+                 s.bg_render ? 1 : 0, s.media_panel ? 1 : 0,
+                 need_reconnect ? 1 : 0, layout_changed ? 1 : 0);
             if (!need_reconnect) return ApplyResult::Applied;
             // /info is only read at session start.
             if (!wireless->current_phone_id().empty()) {
@@ -418,6 +496,16 @@ int main(int argc, char** argv) {
         renderer->set_callbacks(
             [&](int area_idx) { hub.send_view_area(area_idx); },
             [&](bool visible) {
+                if (visible) {
+                    bool fullscreen = true;
+                    {
+                        std::lock_guard<std::mutex> lk(settings_mu);
+                        fullscreen = settings.fullscreen;
+                    }
+                    const bool currently_maximized =
+                        renderer->live_state().active_view_area == kViewAreaMaximized;
+                    if (fullscreen != currently_maximized) apply_window_layout(fullscreen);
+                }
                 if (visible && session_link.load() != LinkKind::None) hub.send_force_keyframe();
                 if (visible) wireless->call_now();
                 if (!visible) ui->close_panel();

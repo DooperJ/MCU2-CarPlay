@@ -29,7 +29,7 @@ private:
     unsigned tex_prog_ = 0, dot_prog_ = 0;
     int tex_u_rect_ = -1, tex_u_uv_ = -1, tex_u_tex_ = -1;
     int dot_u_rect_ = -1, dot_u_uv_ = -1, dot_u_color_ = -1, dot_u_radius_ = -1, dot_u_ring_ = -1, dot_u_stretch_ = -1;
-    Texture page_, panel_, alert_;
+    Texture page_, panel_, alert_, quick_;
 };
 
 } // namespace carplay

@@ -17,6 +17,7 @@ struct Settings {
     int size_level = kDefaultDisplaySize; // 1 (largest) .. 5 (smallest)
     int fps = 60;          // 60 or 30
     bool hevc = false;     // H.264 default: rock-solid Intel APL VA-API DPB + lower memory
+    bool fullscreen = true; // maximized Tesla window; false = right-side card
     bool bg_render = false;  // keep refreshing offscreen composite window at ~4 FPS while collapsed
     bool media_panel = true; // claim left media card & steering controls (false = coexist freely with car media)
 
@@ -26,7 +27,7 @@ struct Settings {
 
     bool operator==(const Settings& o) const {
         return connection == o.connection && size_level == o.size_level && fps == o.fps && hevc == o.hevc &&
-               bg_render == o.bg_render && media_panel == o.media_panel;
+               fullscreen == o.fullscreen && bg_render == o.bg_render && media_panel == o.media_panel;
     }
     bool operator!=(const Settings& o) const { return !(*this == o); }
 };

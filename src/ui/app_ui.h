@@ -45,9 +45,9 @@ public:
         FactoryPaired,      // the phone has to be removed from the car's own Bluetooth first
     };
     enum class Hit {
-        None, OpenSettings, Done, Connection, Size, Fps, Codec, PairWireless, ConnectWireless, SwitchWifiOn, TogglePhone,
+        None, OpenSettings, Done, Connection, Size, Layout, Fps, Codec, PairWireless, ConnectWireless, SwitchWifiOn, TogglePhone,
         ForgetWired, ForgetWireless, ForgetAll, // index = phone
-        ToggleAdvanced, BgRender, MediaPanel, ToggleStatus, Apply, CloseNote
+        ToggleAdvanced, BgRender, MediaPanel, ToggleStatus, Apply, CloseNote, QuickCard
     };
 
     struct HitBox {
@@ -77,6 +77,9 @@ public:
         const Canvas* alert = nullptr; // a message on top of everything, also of CarPlay
         bool alert_changed = false;
         RectF alert_rect;
+        const Canvas* quick = nullptr; // fullscreen-only "card" shortcut over CarPlay
+        bool quick_changed = false;
+        RectF quick_rect;
     };
 
     AppUi(std::string font_path, UiActions actions);
@@ -252,13 +255,19 @@ private:
     std::vector<HitBox> panel_hits_;
 
     // Render thread only
-    Canvas page_canvas_, panel_canvas_, alert_canvas_;
+    Canvas page_canvas_, panel_canvas_, alert_canvas_, quick_canvas_;
     std::string drawn_alert_;
     int drawn_alert_w_ = 0, drawn_alert_h_ = 0; // of the window
     PageView drawn_page_;
     PanelView drawn_panel_;
     std::vector<Dot> dot_anchors_;
     bool page_drawn_ = false, panel_drawn_ = false;
+    bool quick_drawn_ = false;
+    int quick_canvas_w_ = 0, quick_canvas_h_ = 0;
+    RectF quick_rect_; // window pixels; w = 0: not shown
+    uint64_t quick_until_ = 0; // shortcut is visible until this time; hidden area still reveals it
+    bool quick_full_video_ = false;
+    bool quick_visible_ = false;
     float panel_pos_ = 0; // 0 closed .. 1 open
     uint64_t last_prepare_ = 0;
     int seen_w_ = 0, seen_h_ = 0;

@@ -128,14 +128,24 @@ void TouchInput::run_loop() {
                     }
                 } else if (e.type == EV_SYN && e.code == SYN_REPORT) {
                     ws = renderer_.live_state();
+                    // In maximized mode the i2v interactive rect is clipped to
+                    // 1920x1100 (Tesla's bottom bar), while the full-screen
+                    // CarPlay canvas is 1920x1200. Touch coordinates must map
+                    // directly to that full 16:10 canvas, not be stretched over 1100.
+                    const bool maximized = ws.active_view_area == kViewAreaMaximized;
+                    // The i2v geometry is clipped at Tesla's bottom bar (1100 px),
+                    // but the full-screen CarPlay dock extends to the bottom edge of
+                    // the 1920x1200 canvas. Capture the whole display in fullscreen.
+                    const int capture_w = maximized ? kDispW : ws.rect.w;
+                    const int capture_h = maximized ? kDispH : ws.rect.h;
                     bool emit = false;
                     bool released_slots[kMaxSlots] = {false};
                     for (int s = 0; s < kMaxSlots; ++s) {
                         if (!slots[s].dirty) continue;
                         if (slots[s].is_new && slots[s].active) {
                             bool in = ws.visible && ws.rect.w > 0 && ws.rect.h > 0 &&
-                                      slots[s].sx >= ws.rect.x && slots[s].sx < ws.rect.x + ws.rect.w &&
-                                      slots[s].sy >= ws.rect.y && slots[s].sy < ws.rect.y + ws.rect.h;
+                                      slots[s].sx >= ws.rect.x && slots[s].sx < ws.rect.x + capture_w &&
+                                      slots[s].sy >= ws.rect.y && slots[s].sy < ws.rect.y + capture_h;
                             // Do NOT capture touches landing inside any partial occlusion popup (App Launcher, HVAC, etc.)
                             if (in) {
                                 for (const auto& occ : ws.occlusions) {
@@ -168,8 +178,12 @@ void TouchInput::run_loop() {
                         for (int s = 0; s < kMaxSlots && contacts.size() < 2; ++s) {
                             bool is_down = slots[s].active && slots[s].captured;
                             if (!is_down && !released_slots[s]) continue;
-                            double nx = static_cast<double>(slots[s].sx - ws.rect.x) / ws.rect.w;
-                            double ny = static_cast<double>(slots[s].sy - ws.rect.y) / ws.rect.h;
+                            double nx = maximized
+                                ? static_cast<double>(slots[s].sx - ws.rect.x) / va.w
+                                : static_cast<double>(slots[s].sx - ws.rect.x) / ws.rect.w;
+                            double ny = maximized
+                                ? static_cast<double>(slots[s].sy - ws.rect.y) / va.h
+                                : static_cast<double>(slots[s].sy - ws.rect.y) / ws.rect.h;
                             nx = std::clamp(nx, 0.0, 1.0);
                             ny = std::clamp(ny, 0.0, 1.0);
                             HidTouchContact c;

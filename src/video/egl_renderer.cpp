@@ -243,6 +243,8 @@ struct VideoGlPipeline {
               const std::shared_ptr<DecodedVideoFrame>& frame, uint64_t fgen) {
         static const GLfloat quad[8] = {-1.f, -1.f, 1.f, -1.f, -1.f, 1.f, 1.f, 1.f};
 
+        // The maximized view area is the full 1920x1200 16:10 canvas, while the
+        // card is 1180x1040; in both modes the stream fills the Tesla window 1:1.
         glViewport(0, 0, win_w, win_h);
         if (frame && frame->width > 0 && frame->height > 0) {
             if (fgen != uploaded_gen) {
@@ -561,6 +563,8 @@ void EglRenderer::render_loop_composite() {
         (void)force_upload_check;
         const bool has_video = (frame && frame->width > 0 && frame->height > 0);
         video_gl.draw(edpy, win_w, win_h, cur_view_area, frame, fgen);
+        // Vehicle/settings overlays are laid out in full-window coordinates.
+        glViewport(0, 0, win_w, win_h);
         ui_was_drawn = ui.draw(win_w, win_h, has_video, now_ms());
         had_video = has_video;
         eglSwapBuffers(edpy, surf);
@@ -829,6 +833,12 @@ void EglRenderer::render_loop_composite() {
                     }
                     LOGI(kTag, "Card INTERACTIVE %dx%d+%d+%d (occ=%zu)",
                          i2v_rect.w, i2v_rect.h, i2v_rect.x, i2v_rect.y, i2v_occlusions.size());
+                    // Publish the freshly measured view area before notifying the owner;
+                    // main.cpp uses live_state().active_view_area to enforce the saved layout.
+                    {
+                        std::lock_guard<std::mutex> lk(state_mu_);
+                        state_.active_view_area = cur_view_area;
+                    }
                     if (on_visible_) on_visible_(true);
                 }
             } else if (i2v_visible) {
