@@ -1,6 +1,7 @@
 #pragma once
 
 #include "airplay/hid.h"
+#include "app/feedback.h"
 #include "common/link_phase.h"
 #include "config/phone_book.h"
 #include "config/settings.h"
@@ -29,6 +30,8 @@ struct UiActions {
     std::function<void()> switch_wifi_on;
     // Full screen allowed at all; and show it (or the card) now and from now on.
     std::function<void(bool allowed, bool full)> set_fullscreen;
+    // Report a problem, a name from kFeedbackKinds. feedback_done() follows. Unset: not offered.
+    std::function<void(const std::string& kind)> send_feedback;
 };
 
 // Waiting page and settings drawer: state, layout, touch handling and drawing (into memory;
@@ -49,7 +52,8 @@ public:
     enum class Hit {
         None, OpenSettings, Done, FullscreenOn, Layout, Connection, Size, Fps, Codec, PairWireless, ConnectWireless, SwitchWifiOn, TogglePhone,
         ForgetWired, ForgetWireless, ForgetAll, // index = phone
-        ToggleAdvanced, ReverseRestore, BgRender, MediaPanel, ToggleStatus, Apply, CloseNote
+        ToggleAdvanced, ReverseRestore, BgRender, MediaPanel, ToggleStatus,
+        ToggleFeedback, FeedbackKind, SendFeedback, Apply, CloseNote
     };
 
     struct HitBox {
@@ -99,6 +103,7 @@ public:
     void set_in_call(bool in_call);
     void call_unanswered(); // after UiActions::connect_wireless
     void wifi_stays_off();  // after UiActions::switch_wifi_on
+    void feedback_done(const FeedbackResult& r); // after UiActions::send_feedback
     void show_notice(std::string text); // for a moment, at the foot of the drawer
     void show_alert(std::string text);  // for some seconds, on top of whatever is showing
     // CarPlay shares a 2.4 GHz channel with the car's Wi-Fi: says so until the user closes it or it is
@@ -121,6 +126,7 @@ public:
     std::vector<HitBox> hit_boxes_for_test() const; // window pixels
 
 private:
+    enum class Report { Choosing, Sending, Taken, Failed };
     struct PageView {
         int w = 0, h = 0;
         Page page = Page::WaitingUsb;
@@ -153,6 +159,10 @@ private:
         int scroll = 0;
         bool advanced_open = false;
         bool status_open = false;
+        bool feedback_offered = false, feedback_open = false;
+        int feedback_kind = -1;
+        Report report = Report::Choosing;
+        FeedbackResult report_result;
         bool can_apply = false;
         bool full_available = false;
         std::string hint;
@@ -164,6 +174,9 @@ private:
                    expanded == o.expanded && confirm == o.confirm &&
                    pressed == o.pressed && pressed_index == o.pressed_index &&
                    scroll == o.scroll && advanced_open == o.advanced_open &&
+                   feedback_offered == o.feedback_offered && feedback_open == o.feedback_open &&
+                   feedback_kind == o.feedback_kind && report == o.report &&
+                   report_result.number == o.report_result.number && report_result.log == o.report_result.log &&
                    status_open == o.status_open && can_apply == o.can_apply && full_available == o.full_available &&
                    hint == o.hint && status == o.status;
         }
@@ -178,12 +191,13 @@ private:
     void move_locked(float x, float y);
     const HitBox* find_hit_locked(float x, float y) const;
     void close_locked();
+    void reset_feedback_locked();
 
     struct PanelLayout {
         std::vector<HitBox> hits;
         RectF body;
         float content_h = 0;
-        float phone_bottom = 0, advanced_bottom = 0; // of the opened cards
+        float phone_bottom = 0, advanced_bottom = 0, status_bottom = 0; // of the opened cards
     };
     // A numbered guide; `active` is the step to do now, earlier ones are ticked off.
     struct Steps {
@@ -241,11 +255,16 @@ private:
     bool guide_open_ = false; // wireless was just switched on and there is no phone for it yet
     bool advanced_open_ = false;
     bool status_open_ = false;
+    bool feedback_open_ = false;
+    int feedback_kind_ = -1; // index in kFeedbackKinds
+    Report report_ = Report::Choosing;
+    FeedbackResult report_result_;
+    bool feedback_seen_ = false; // the answer was on screen
     // Drawer and gesture
     bool panel_open_ = false;
     bool page_visible_ = true;
     float scroll_ = 0;
-    enum class ScrollTo { None, Phone, Advanced, End } scroll_to_ = ScrollTo::None;
+    enum class ScrollTo { None, Phone, Advanced, Status, End } scroll_to_ = ScrollTo::None;
     bool touching_ = false;
     bool dragging_ = false;
     float down_x_ = 0, down_y_ = 0, last_x_ = 0, last_y_ = 0, scroll_at_down_ = 0;

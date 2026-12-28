@@ -4,6 +4,8 @@
 #
 #   sh /home/thirdparty/carplay/scripts/collect-logs.sh [HOURS]      (default: the last 6 hours)
 #
+# MINUTES=30 instead of HOURS takes only the lines of that time; OUT=<file> names the package.
+#
 # Run it before restarting the car: carplayd's log lies in memory. Link keys, passwords, Wi-Fi names and
 # most of each Bluetooth/Wi-Fi address are blanked out. Phone names stay: look through it before
 # passing it on.
@@ -15,8 +17,10 @@ RUN="/run/thirdparty/carplay"
 STATE="/home/thirdparty/carplay/state"
 STAMP="$(date '+%m%d-%H%M%S')"
 D="$RUN/diag-$STAMP"
-OUT="$RUN/carplay-logs-$STAMP.tar.gz"
-MIN=$((HOURS * 60))
+OUT="${OUT:-$RUN/carplay-logs-$STAMP.tar.gz}"
+MIN="${MINUTES:-$((HOURS * 60))}"
+SINCE=""
+[ -z "${MINUTES:-}" ] || SINCE="$(date -d "@$(($(date +%s) - MINUTES * 60))" '+%m-%d_%H:%M:%S')"
 umask 077
 mkdir -p "$D" || exit 1
 trap 'rm -rf "$D"' EXIT
@@ -28,16 +32,23 @@ mask() {
         -e "s/(ssid|SSID)( ?[=:]? ?)([\"'])[^\"']*[\"']/\1\2<hidden>/g" -e 's/SSID: .*/SSID: <hidden>/' \
         -e 's/(psk|passphrase|Passphrase)([^ ]?[=:] ?).*/\1\2<hidden>/'
 }
+# With MINUTES: lines start with [year-]month-day_time; those without a time belong to the one before.
+recent() {
+    if [ -z "$SINCE" ]; then cat; else
+        awk -v since="$SINCE" '{ t = $0; sub(/^20[0-9][0-9]-/, "", t) }
+            t ~ /^[0-9][0-9]-[0-9][0-9]_[0-9][0-9]:/ { on = substr(t, 1, 14) >= since } on'
+    fi
+}
 # A car service's log of the last hours, current and rotated ones, only the lines that matter.
 service_log() { # name, pattern
     [ -d "/var/log/$1" ] || return 0
     private='metadata|title|artist|album|caller|contact|phonebook|vcard|callerId|message|number'
     { find "/var/log/$1" -name '@*' -mmin "-$MIN" | sort | while read -r f; do
           case "$(head -c 2 "$f" | od -An -tx1 | tr -d ' ')" in 1f8b) zcat "$f" ;; *) cat "$f" ;; esac
-      done; cat "/var/log/$1/current"; } 2>/dev/null | grep -aE "$2" | grep -aviE "$private" | tail -n 30000 | mask > "$D/$1.txt"
+      done; cat "/var/log/$1/current"; } 2>/dev/null | recent | grep -aE "$2" | grep -aviE "$private" | tail -n 30000 | mask > "$D/$1.txt"
 }
 
-for f in "$RUN"/carplayd.log*; do [ -f "$f" ] && mask < "$f" > "$D/$(basename "$f")"; done
+for f in "$RUN"/carplayd.log*; do [ -f "$f" ] && recent < "$f" | mask > "$D/$(basename "$f")"; done
 
 {
     echo "== time, version"; date; uptime; cat /etc/version 2>/dev/null | head -3

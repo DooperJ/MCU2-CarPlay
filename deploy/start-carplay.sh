@@ -49,6 +49,10 @@ if [ -f "$PERSIST/scripts/bsa-dg-overlay.sh" ]; then
     EXTRA_ARGS="--bt-overlay $PERSIST/scripts/bsa-dg-overlay.sh $EXTRA_ARGS"
 fi
 
+if [ -f "$PERSIST/scripts/send-feedback.sh" ]; then
+    EXTRA_ARGS="--feedback-script $PERSIST/scripts/send-feedback.sh $EXTRA_ARGS"
+fi
+
 # 2. Ensure native CarPlay icon is mounted
 if [ "$REFRESH_ICON" -eq 1 ] || [ ! -d "/usr/tesla/UI/assets/web-apps/tesla.carplay" ] || \
    [ ! -d "/usr/tesla/UI/assets/web-apps/tesla.carplayfull" ]; then

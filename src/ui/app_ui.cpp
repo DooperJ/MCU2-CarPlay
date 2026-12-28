@@ -216,11 +216,32 @@ void AppUi::open_panel() {
     scroll_ = 0;
     advanced_open_ = false;
     status_open_ = false;
+    reset_feedback_locked();
     expanded_.clear();
     confirm_ = Hit::None;
     notice_.clear();
     touching_ = dragging_ = false;
     pressed_ = Hit::None;
+}
+
+void AppUi::feedback_done(const FeedbackResult& r) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (report_ != Report::Sending) return;
+    report_ = r.ok ? Report::Taken : Report::Failed;
+    report_result_ = r;
+    feedback_seen_ = panel_open_;
+}
+
+// The drawer opens: a report on its way, and an answer nobody has seen, stay.
+void AppUi::reset_feedback_locked() {
+    if (report_ == Report::Sending) return;
+    if (report_ != Report::Choosing && !feedback_seen_) { // show it now
+        feedback_seen_ = true;
+        return;
+    }
+    feedback_open_ = false;
+    feedback_kind_ = -1;
+    report_ = Report::Choosing;
 }
 
 void AppUi::close_panel() {
@@ -343,11 +364,12 @@ void AppUi::move_locked(float x, float y) {
 }
 
 void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
-    enum class Todo { None, Apply, Forget, Pair, Connect, WifiOn, Layout } todo = Todo::None;
+    enum class Todo { None, Apply, Forget, Pair, Connect, WifiOn, Layout, Feedback } todo = Todo::None;
     bool full_on = false, full = false;
     Settings apply_settings;
     PairedPhone forget;
     bool pair_on = false;
+    std::string feedback;
     {
         std::lock_guard<std::mutex> lk(mu_);
         int down = 0;
@@ -389,6 +411,7 @@ void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
                 scroll_ = 0;
                 advanced_open_ = false;
                 status_open_ = false;
+                reset_feedback_locked();
                 expanded_.clear();
                 notice_.clear();
                 break;
@@ -439,7 +462,22 @@ void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
             case Hit::MediaPanel: draft_.media_panel = index == 1; break;
             case Hit::ToggleStatus:
                 status_open_ = !status_open_;
-                if (status_open_) scroll_to_ = ScrollTo::End; // the details open below the fold
+                if (status_open_) scroll_to_ = ScrollTo::Status; // the details open below the fold
+                break;
+            case Hit::ToggleFeedback:
+                feedback_open_ = !feedback_open_;
+                if (feedback_open_) scroll_to_ = ScrollTo::End;
+                break;
+            case Hit::FeedbackKind:
+                if (report_ == Report::Sending) break;
+                feedback_kind_ = index;
+                report_ = Report::Choosing;
+                break;
+            case Hit::SendFeedback:
+                if (feedback_kind_ < 0 || report_ == Report::Sending || report_ == Report::Taken) break;
+                report_ = Report::Sending;
+                feedback = kFeedbackKinds[feedback_kind_].name;
+                todo = Todo::Feedback;
                 break;
             case Hit::TogglePhone: {
                 if (index < 0 || index >= static_cast<int>(phones_.size())) break;
@@ -498,6 +536,7 @@ void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
     if (todo == Todo::Pair && actions_.pair_wireless) actions_.pair_wireless(pair_on);
     if (todo == Todo::Connect && actions_.connect_wireless) actions_.connect_wireless();
     if (todo == Todo::Layout && actions_.set_fullscreen) actions_.set_fullscreen(full_on, full);
+    if (todo == Todo::Feedback && actions_.send_feedback) actions_.send_feedback(feedback);
     if (todo == Todo::WifiOn && actions_.switch_wifi_on) actions_.switch_wifi_on();
     if (todo == Todo::Apply && actions_.apply) {
         const ApplyResult r = actions_.apply(apply_settings);
@@ -547,6 +586,11 @@ AppUi::PanelView AppUi::panel_view_locked(int w, int h, uint64_t now) const {
     v.scroll = static_cast<int>(std::lround(scroll_));
     v.advanced_open = advanced_open_;
     v.status_open = status_open_;
+    v.feedback_offered = static_cast<bool>(actions_.send_feedback);
+    v.feedback_open = feedback_open_;
+    v.feedback_kind = feedback_kind_;
+    v.report = report_;
+    v.report_result = report_result_;
     v.wireless = wireless_;
     v.session = session_link_;
     v.can_apply = draft_ != saved_ && (!in_call_ || !interrupts_locked());
@@ -698,11 +742,13 @@ AppUi::Frame AppUi::prepare(int win_w, int win_h, bool has_video, uint64_t now) 
         body_rect_ = layout.body;
         content_h_ = layout.content_h;
         const float max_scroll = std::max(0.0f, content_h_ - body_rect_.h);
-        if (scroll_to_ == ScrollTo::End && panel.status_open) {
+        if (scroll_to_ == ScrollTo::End && panel.feedback_open) {
             scroll_ = max_scroll;
         } else if ((scroll_to_ == ScrollTo::Phone && layout.phone_bottom > 0) ||
-                   (scroll_to_ == ScrollTo::Advanced && panel.advanced_open)) {
-            const float bottom = scroll_to_ == ScrollTo::Phone ? layout.phone_bottom : layout.advanced_bottom;
+                   (scroll_to_ == ScrollTo::Advanced && panel.advanced_open) ||
+                   (scroll_to_ == ScrollTo::Status && panel.status_open)) {
+            const float bottom = scroll_to_ == ScrollTo::Phone ? layout.phone_bottom
+                               : scroll_to_ == ScrollTo::Advanced ? layout.advanced_bottom : layout.status_bottom;
             scroll_ = std::max(scroll_, scroll_ + bottom - body_rect_.bottom());
         }
         scroll_ = std::clamp(scroll_, 0.0f, max_scroll);
@@ -1390,6 +1436,55 @@ AppUi::PanelLayout AppUi::draw_panel(const PanelView& v) {
                        21 * u, kText, false, Canvas::Align::Right);
                 ry += row;
             }
+        }
+        y = out.status_bottom = r.bottom() + 14 * u;
+    }
+
+    if (v.feedback_offered) {
+        const float tile_h = 66 * u, gap = 12 * u, line = 28 * u, button_h = 70 * u;
+        const bool sending = v.report == Report::Sending, taken = v.report == Report::Taken;
+        const RectF r = fold_card("问题反馈", v.feedback_open, 2 * tile_h + gap + 2 * line + button_h + 62 * u,
+                                  sending ? "正在上传" : "", kTextDim, Hit::ToggleFeedback);
+        if (v.feedback_open) {
+            const float x = r.x + 22 * u, width = r.w - 44 * u, tw = (width - 2 * gap) / 3;
+            float ry = r.y + 76 * u;
+            for (int i = 0; i < kFeedbackKindCount; ++i) {
+                const RectF t{x + (i % 3) * (tw + gap), ry + (i / 3) * (tile_h + gap), tw, tile_h};
+                c.round_rect(t, 16 * u, pressed(Hit::FeedbackKind, i) && !sending ? kTilePressed : kTileInset);
+                if (i == v.feedback_kind) chosen(c, t, 16 * u, u);
+                else c.round_rect_stroke(t, 16 * u, 1.2f * u, kText.alpha(0.08f));
+                c.text(font_, kFeedbackKinds[i].label, t.cx(), t.cy() + 8 * u, 23 * u, kText, false, Canvas::Align::Center);
+                hits.push_back({t, Hit::FeedbackKind, i, true});
+            }
+            ry += 2 * tile_h + gap + 14 * u;
+
+            std::string first = "上传时会收集最近 30 分钟的运行日志，", second = "包含手机名称和连接记录，用于排查问题";
+            Color color = kTextDim;
+            if (taken) {
+                using Log = FeedbackResult::Log;
+                first = "反馈已收到，编号 " + v.report_result.number;
+                second = v.report_result.log == Log::Sent ? "谢谢，追问进展时请提供这个编号"
+                       : v.report_result.log == Log::Full ? "今天的日志名额已满，这次只提交了问题类型"
+                       : v.report_result.log == Log::Again ? "今天已收过这台车的日志，这次只提交了问题类型"
+                                                          : "日志没有传上去，这次只提交了问题类型";
+                color = kGreen;
+            } else if (v.report == Report::Failed) {
+                first = "暂时传不上去";
+                second = "请检查车机网络，稍后再试";
+                color = kAmber;
+            }
+            c.text(font_, first, x, ry + 20 * u, 19 * u, color);
+            c.text(font_, second, x, ry + line + 20 * u, 19 * u, kTextDim);
+            ry += 2 * line + 14 * u;
+
+            const RectF b{x, ry, width, button_h};
+            const bool can = v.feedback_kind >= 0 && !sending && !taken;
+            if (!can) c.round_rect(b, b.h / 2, kTileInset);
+            else if (pressed(Hit::SendFeedback, 0)) c.round_rect(b, b.h / 2, kAccentTo);
+            else c.round_rect(b, b.h / 2, kAccentFrom, kAccentTo);
+            c.text(font_, sending ? "正在上传…" : taken ? "已提交" : v.feedback_kind < 0 ? "请先选择问题类型" : "确认上传",
+                   b.cx(), b.cy() + 9 * u, 25 * u, can ? kText : kTextOff, false, Canvas::Align::Center);
+            hits.push_back({b, Hit::SendFeedback, 0, true});
         }
         y = r.bottom() + 18 * u;
     }

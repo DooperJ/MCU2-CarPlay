@@ -65,6 +65,7 @@ void print_usage(const char* argv0) {
         "  --no-wireless       Start with the cable only, regardless of the saved setting\n"
         "  --bt-mac MAC        Only ever connect this phone wirelessly (default: any paired one)\n"
         "  --bt-overlay PATH   bsa-dg-overlay.sh, applied before Bluetooth is first used (default: none)\n"
+        "  --feedback-script PATH  send-feedback.sh; without it the settings offer no feedback\n"
         "  --headless          Run without X11/EGL/touch (protocol/audio bench mode)\n"
         "  --debug             Enable verbose logging\n"
         "  --quiet             Log warnings and errors only\n",
@@ -90,6 +91,7 @@ int main(int argc, char** argv) {
     int wireless_override = -1; // -1 = use the saved setting
     std::string wireless_bt_mac;
     std::string bt_overlay_script;
+    std::string feedback_script;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -112,6 +114,7 @@ int main(int argc, char** argv) {
         else if (arg == "--wireless") wireless_override = 1;
         else if (arg == "--no-wireless") wireless_override = 0;
         else if (arg == "--bt-overlay" && i + 1 < argc) bt_overlay_script = argv[++i];
+        else if (arg == "--feedback-script" && i + 1 < argc) feedback_script = argv[++i];
         else if (arg == "--bt-mac" && i + 1 < argc) wireless_bt_mac = argv[++i];
         else if (arg == "--headless") headless = true;
         else if (arg == "--debug") set_log_level(LogLevel::Debug);
@@ -182,6 +185,7 @@ int main(int argc, char** argv) {
 
     // 3. UI (waiting page + settings drawer) + Video Decoder + EGL Renderer + Passive Touch
     std::unique_ptr<AppUi> ui;
+    FeedbackSender feedback(feedback_script, [&](const FeedbackResult& r) { ui->feedback_done(r); });
     VaapiDecoder decoder;
     std::unique_ptr<EglRenderer> renderer;
     std::unique_ptr<TouchRouter> touch_router;
@@ -269,6 +273,10 @@ int main(int argc, char** argv) {
             save_window_mode(allowed, full);
             if (touch) touch->set_swipes(allowed);
             renderer->set_fullscreen(full);
+        };
+        if (!feedback_script.empty()) actions.send_feedback = [&](const std::string& kind) {
+            const LinkKind link = session_link.load();
+            feedback.send(kind, link == LinkKind::Wired ? "wired" : link == LinkKind::Wireless ? "wireless" : "none");
         };
         ui = std::make_unique<AppUi>(font_path, std::move(actions));
         ui->set_saved_settings(settings);

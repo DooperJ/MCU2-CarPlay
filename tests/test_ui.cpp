@@ -362,6 +362,7 @@ struct Harness {
     std::vector<bool> pairing;
     std::vector<int> layouts; // 0 = switched off, 1 = card, 2 = full screen
     int connects = 0;
+    std::vector<std::string> reports;
     std::function<void()> wifi_on;
     std::function<void()> during_apply;
     AppUi ui;
@@ -377,7 +378,8 @@ struct Harness {
                   [this](bool on) { pairing.push_back(on); },
                   [this] { ++connects; },
                   [this] { if (wifi_on) wifi_on(); },
-                  [this](bool on, bool full) { layouts.push_back(on ? full + 1 : 0); }}) {}
+                  [this](bool on, bool full) { layouts.push_back(on ? full + 1 : 0); },
+                  [this](const std::string& kind) { reports.push_back(kind); }}) {}
 
     AppUi::Frame settle() { // long enough for the slide and the resize delay
         for (int i = 0; i < 20; ++i) { t += 30; ui.prepare(w, h, video, t); }
@@ -1166,6 +1168,69 @@ void test_connection_mode() {
 
 } // namespace
 
+void test_feedback() {
+    const FeedbackResult sent = parse_feedback("some warning\nok A7K2 sent\n"), full = parse_feedback("ok B3C4 full\n");
+    CHECK(sent.ok && sent.number == "A7K2" && sent.log == FeedbackResult::Log::Sent);
+    CHECK(full.ok && full.log == FeedbackResult::Log::Full);
+    CHECK(parse_feedback("ok B3C4 nolog").log == FeedbackResult::Log::Missing);
+    CHECK(!parse_feedback("curl: (6) no host\nfailed\n").ok && !parse_feedback("").ok && !parse_feedback("ok").ok);
+
+    const int sizes[][2] = {{1180, 1040}, {1920, 1100}, {1180, 980}};
+    for (const auto& sz : sizes) {
+        Harness x(sz[0], sz[1]);
+        const auto shot = [&](const char* name) { save_shot(std::string("feedback-") + name + "-" + std::to_string(x.w) + "x" + std::to_string(x.h), x.settle(), x.w, x.h); };
+        const auto to_card = [&] {
+            const RectF size = x.find(Hit::Size, 4);
+            for (int i = 0; i < 3; ++i) x.drag(size.cx(), x.h * 0.75f, x.h * 0.25f);
+        };
+        x.ui.set_phones(kPhones, "");
+        x.ui.open_panel();
+        x.settle();
+        to_card();
+        CHECK(x.find(Hit::ToggleFeedback, 0).y > x.find(Hit::ToggleStatus, 0).y); // the last one
+        x.tap(Hit::ToggleFeedback);
+        shot("open");
+        // Everything of it is on screen, and nothing is sent before a kind is chosen.
+        CHECK(x.find(Hit::SendFeedback, 0).bottom() < x.h - 150);
+        x.tap(Hit::SendFeedback);
+        CHECK(x.reports.empty());
+        x.tap(Hit::FeedbackKind, 1);
+        shot("chosen");
+        x.tap(Hit::SendFeedback);
+        CHECK(x.reports.size() == 1 && x.reports[0] == "sound");
+        shot("sending");
+        x.tap(Hit::SendFeedback); // once is enough, and the kind is settled
+        x.tap(Hit::FeedbackKind, 2);
+        CHECK(x.reports.size() == 1);
+        x.ui.feedback_done({}); // did not work: again
+        shot("failed");
+        x.tap(Hit::SendFeedback);
+        CHECK(x.reports.size() == 2 && x.reports[1] == "sound");
+        x.ui.feedback_done(full);
+        shot("full");
+        x.tap(Hit::SendFeedback);
+        CHECK(x.reports.size() == 2);
+        x.tap(Hit::FeedbackKind, 0); // another problem
+        x.tap(Hit::SendFeedback);
+        CHECK(x.reports.size() == 3 && x.reports[2] == "connect");
+        // The answer comes while the drawer is closed: shown the next time, forgotten after that.
+        x.ui.close_panel();
+        x.settle();
+        x.ui.feedback_done(sent);
+        x.ui.open_panel();
+        x.settle();
+        to_card();
+        CHECK(x.find(Hit::FeedbackKind, 0).w > 0);
+        shot("sent");
+        x.ui.close_panel();
+        x.settle();
+        x.ui.open_panel();
+        x.settle();
+        CHECK(x.find(Hit::FeedbackKind, 0).w == 0);
+    }
+    std::printf("[PASS] test_feedback\n");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) g_shots = argv[1];
     test_settings_store();
@@ -1186,6 +1251,7 @@ int main(int argc, char** argv) {
     test_alert();
     test_slow_wifi_note();
     test_switch_wifi_on();
+    test_feedback();
     std::printf("ALL UI UNIT TESTS PASSED!\n");
     return 0;
 }

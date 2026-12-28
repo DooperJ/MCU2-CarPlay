@@ -132,6 +132,7 @@ target_compile_options(carplay_core PRIVATE -O2 -Wall -Wextra -Wno-unused-parame
 add_library(carplay_ui STATIC
     src/ui/canvas.cpp
     src/ui/app_ui.cpp
+    src/app/feedback.cpp
     src/input/touch_router.cpp
 )
 target_include_directories(carplay_ui PRIVATE ${FREETYPE_INCLUDE_DIRS})
