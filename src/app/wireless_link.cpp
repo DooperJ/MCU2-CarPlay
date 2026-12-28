@@ -794,6 +794,7 @@ void WirelessLink::run_session(const BdAddr& target) {
 
     Iap2CarPlayConfig tunnel_cfg;
     tunnel_cfg.wireless = Iap2WirelessBootstrap::tunnel_frames(wcfg);
+    tunnel_cfg.motion = hooks_.motion;
     auto tunnel = std::make_unique<Tunnel>(mfi_, std::move(tunnel_cfg), hooks_);
     AirPlayCallbacks cbs = hooks_.session;
     cbs.on_iap_tunnel = [t = tunnel.get()](std::shared_ptr<IapTunnel> stream) { t->offer(std::move(stream)); };

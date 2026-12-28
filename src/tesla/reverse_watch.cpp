@@ -1,6 +1,7 @@
 #include "tesla/reverse_watch.h"
 #include "common/exec.h"
 #include "common/log.h"
+#include "tesla/data_value.h"
 
 #include <chrono>
 
@@ -9,23 +10,14 @@ namespace carplay {
 namespace {
 constexpr const char* kTag = "reverse";
 
-std::string value_of(const std::string& out, const std::string& key) {
-    const size_t at = out.find(key + "=");
-    if (at == std::string::npos) return "";
-    const size_t b = at + key.size() + 1;
-    std::string v = out.substr(b, out.find('\n', b) - b);
-    if (v.size() >= 2 && v.front() == '"') v = v.substr(1, v.rfind('"') - 1);
-    return v[0] == '<' ? "" : v; // "<invalid>"
-}
-
 CarView ask_car(std::string& raw) {
     raw = run_output("for v in VAPI_shiftState GUI_backupCameraShowing VAPI_parkBrakeApplied GUI_activeAppView; do "
                      "echo \"$v=$(timeout 1 /usr/local/bin/lv $v 2>/dev/null | head -n 1)\"; done");
     CarView v;
-    v.gear = parse_gear(value_of(raw, "VAPI_shiftState"));
-    v.camera = value_of(raw, "GUI_backupCameraShowing") == "true";
-    v.park_brake = value_of(raw, "VAPI_parkBrakeApplied") == "true";
-    v.app = value_of(raw, "GUI_activeAppView");
+    v.gear = parse_gear(data_value(raw, "VAPI_shiftState"));
+    v.camera = data_value(raw, "GUI_backupCameraShowing") == "true";
+    v.park_brake = data_value(raw, "VAPI_parkBrakeApplied") == "true";
+    v.app = data_value(raw, "GUI_activeAppView");
     return v;
 }
 } // namespace

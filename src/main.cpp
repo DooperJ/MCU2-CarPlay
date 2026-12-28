@@ -17,6 +17,7 @@
 #include "oem_icon.h" // generated from assets/icon_settings.png
 #include "tesla/factory_bluetooth.h"
 #include "tesla/media_panel.h"
+#include "tesla/car_location.h"
 #include "tesla/reverse_watch.h"
 #include "ui/app_ui.h"
 #include "usb/usb_host.h"
@@ -176,6 +177,14 @@ int main(int argc, char** argv) {
     // reports its session on another.
     std::atomic<int> wired_fps{60}, wireless_fps{60};
     std::atomic<bool> in_call{false}; // over CarPlay
+
+    // The car's position and speed for the phone's maps, over either link.
+    CarLocation car_location;
+    CarMotionSource car_motion;
+    if (CarLocation::available()) {
+        car_location.start();
+        car_motion = [&](CarMotion& m) { return car_location.latest(m); };
+    }
 
     UsbHost usb;
     LinkArbiter arbiter;
@@ -399,6 +408,7 @@ int main(int argc, char** argv) {
         wp.bt_overlay_script = bt_overlay_script;
         wp.factory = &factory_bt;
         WirelessLink::Hooks wh;
+        wh.motion = car_motion;
         wh.permit = [&]() { return arbiter.wireless(now_ms()); };
         wh.display = [&]() {
             std::lock_guard<std::mutex> lk(settings_mu);
@@ -542,6 +552,7 @@ int main(int argc, char** argv) {
             params.airplay_pubkey_hex = hap_store.identity().public_key_hex();
             params.airplay_source_version = ap_cfg.source_version;
             params.carplay_active = [&]() { return airplay.is_session_active(); };
+            params.motion = car_motion;
             // A phone still in a wireless session may ignore the cable's invitation.
             params.before_start = [&]() {
                 if (!wireless->wait_closed(5000)) LOGW(kTag, "the wireless session is still not closed");

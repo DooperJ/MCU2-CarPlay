@@ -246,6 +246,17 @@ int test_wireless_iap2_frames() {
     }
     CHECK(has_5703 && !has_ae03);
 
+    // The car's position is offered inside the session only, not over Bluetooth.
+    CHECK(iap2_find_param(params, 22) == nullptr);
+    const Iap2WirelessFrames tunnel = Iap2WirelessBootstrap::tunnel_frames(cfg);
+    CHECK(tunnel.identification.payload == idf.payload);
+    const auto located = iap2_parse_params(tunnel.identification_with_location.payload);
+    CHECK(located.size() == params.size() + 1 && iap2_find_param(located, 22));
+    const auto component = iap2_parse_params(iap2_find_param(located, 22)->payload);
+    CHECK(iap2_find_param(component, 17) && iap2_find_param(component, 18) && iap2_find_param(component, 20));
+    CHECK(iap2_find_param(located, 6)->payload.size() == p6->payload.size() + 2);
+    CHECK(iap2_find_param(located, 7)->payload.size() == iap2_find_param(params, 7)->payload.size() + 4);
+
     // 2. 0x5703 AccessoryWiFiConfiguration
     Iap2Frame wf = Iap2WirelessBootstrap::build_wifi_config(cfg);
     CHECK(wf.msg_id == 0x5703);

@@ -50,7 +50,7 @@ constexpr uint64_t kMaxArtworkBytes = 4 * 1024 * 1024;
 
 Iap2SessionRunner::Iap2SessionRunner(IByteStream& stream, const MfiAuth& mfi,
                                      const Iap2CarPlayConfig& cfg)
-    : stream_(stream), mfi_(mfi), cfg_(cfg) {}
+    : stream_(stream), mfi_(mfi), cfg_(cfg), offer_location_(cfg.motion != nullptr) {}
 
 void Iap2SessionRunner::set_callbacks(ReadyCb on_ready, NowPlayingCb on_now_playing, ArtworkCb on_artwork) {
     on_ready_ = std::move(on_ready);
@@ -76,17 +76,37 @@ bool Iap2SessionRunner::send_csm(const Iap2Frame& frame) {
     return flush_output();
 }
 
+void Iap2SessionRunner::send_identification() {
+    if (!cfg_.wireless) send_csm(build_identification());
+    else send_csm(offer_location_ ? cfg_.wireless->identification_with_location : cfg_.wireless->identification);
+}
+
+void Iap2SessionRunner::handle_rejection(const Bytes& payload) {
+    std::string ids;
+    for (const Iap2Param& p : iap2_parse_params(payload)) ids += " " + std::to_string(p.id);
+    LOGE(kTag, "rx 0x1D03 IdentificationRejected, parameters:%s", ids.empty() ? " none" : ids.c_str());
+    if (!offer_location_) return;
+    // Never lose CarPlay over the position: once more without it.
+    LOGW(kTag, "identifying again without the car's position");
+    offer_location_ = false;
+    send_identification();
+}
+
 Iap2Frame Iap2SessionRunner::build_identification() const {
-    const std::vector<uint16_t> sent_msgs = {
+    std::vector<uint16_t> sent_msgs = {
         0xaa01, 0xaa03, 0x5000, 0x5002, 0x5200, 0x5203,
         0xae00, 0xae02, 0x4157, 0x4159, 0x4154, 0x4156,
         0xae03, 0x4301
     };
-    const std::vector<uint16_t> rx_msgs = {
+    std::vector<uint16_t> rx_msgs = {
         0xaa00, 0xaa02, 0xaa04, 0xaa05, 0xea00, 0xea01,
         0x5001, 0x5201, 0x5202, 0xae01, 0x4158, 0x4155,
         0x4300
     };
+    if (offer_location_) {
+        sent_msgs.push_back(kMsgLocation);
+        rx_msgs.insert(rx_msgs.end(), {kMsgStartLocation, kMsgStopLocation});
+    }
 
     Iap2Builder ea;
     ea.add_u8(0, 1).add_string(1, "com.tesla.carplay.v1").add_u8(2, 0);
@@ -115,8 +135,9 @@ Iap2Frame Iap2SessionRunner::build_identification() const {
      .add_group(10, ea)
      .add_string(12, "en")
      .add_strings(13, {"en"})
-     .add_group(16, usb_host)
-     .add_group(30, rg);
+     .add_group(16, usb_host);
+    if (offer_location_) b.add_group(22, iap2_location_component());
+    b.add_group(30, rg);
     return b.build(kMsgIdentificationInfo);
 }
 
@@ -179,8 +200,9 @@ void Iap2SessionRunner::maybe_send_post_auth_subscriptions() {
 void Iap2SessionRunner::handle_csm_frame(const Iap2Frame& frame) {
     switch (frame.msg_id) {
         case kMsgStartIdentification:
-            LOGI(kTag, "rx 0x1D00 StartIdentification -> tx 0x1D01 (%s)", cfg_.wireless ? "wireless" : "USB");
-            send_csm(cfg_.wireless ? cfg_.wireless->identification : build_identification());
+            LOGI(kTag, "rx 0x1D00 StartIdentification -> tx 0x1D01 (%s, position=%d)", cfg_.wireless ? "wireless" : "USB",
+                 offer_location_ ? 1 : 0);
+            send_identification();
             break;
 
         case kMsgReqAccessoryWifiConfig:
@@ -195,7 +217,7 @@ void Iap2SessionRunner::handle_csm_frame(const Iap2Frame& frame) {
             break;
 
         case kMsgIdentificationRejected:
-            LOGE(kTag, "rx 0x1D03 IdentificationRejected (%zu bytes)", frame.payload.size());
+            handle_rejection(frame.payload);
             break;
 
         case kMsgReqAuthCert:
@@ -230,6 +252,14 @@ void Iap2SessionRunner::handle_csm_frame(const Iap2Frame& frame) {
 
         case kMsgAuthFailed:
             LOGE(kTag, "rx 0xAA04 AuthenticationFailed!");
+            break;
+
+        case kMsgStartLocation:
+            if (offer_location_) location_.start(frame.payload);
+            break;
+
+        case kMsgStopLocation:
+            location_.stop();
             break;
 
         case kMsgCarPlayAvailability:
@@ -461,6 +491,9 @@ void Iap2SessionRunner::run(const std::atomic<bool>& cancel_flag) {
             break;
         }
         if (start_deferred_ && !cfg_.carplay_active()) start_carplay();
+        if (location_.active()) {
+            for (const auto& f : location_.poll(cfg_.motion, now_ms())) send_csm(f);
+        }
     }
 }
 

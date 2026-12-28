@@ -1,4 +1,5 @@
 #include "wireless/iap2_wireless.h"
+#include "apple/iap2_location.h"
 #include "common/log.h"
 
 #include <algorithm>
@@ -41,20 +42,24 @@ Iap2WirelessBootstrap::Iap2WirelessBootstrap(IByteStream& stream, const MfiAuth&
                                              const Iap2WirelessConfig& cfg)
     : stream_(stream), mfi_(mfi), cfg_(cfg) {}
 
-Iap2Frame Iap2WirelessBootstrap::build_wireless_identification(const Iap2WirelessConfig& cfg) {
+Iap2Frame Iap2WirelessBootstrap::build_wireless_identification(const Iap2WirelessConfig& cfg, bool location) {
     // Wireless CarPlay Identification:
     // - Removes 0xAE03 (PowerSourceUpdate), adds 0x5703 (AccessoryWiFiConfigurationInformation).
     // - Receives 0x4E0D, 0x4E0E, 0x5702 in addition to standard CarPlay messages.
-    const std::vector<uint16_t> sent_msgs = {
+    std::vector<uint16_t> sent_msgs = {
         0xaa01, 0xaa03, 0x5000, 0x5002, 0x5200, 0x5203,
         0xae00, 0xae02, 0x4157, 0x4159, 0x4154, 0x4156,
         0x5703, 0x4301
     };
-    const std::vector<uint16_t> rx_msgs = {
+    std::vector<uint16_t> rx_msgs = {
         0xaa00, 0xaa02, 0xaa04, 0xaa05, 0xea00, 0xea01,
         0x5001, 0x5201, 0x5202, 0xae01, 0x4158, 0x4155,
         0x4e0d, 0x4e0e, 0x5702, 0x4300
     };
+    if (location) {
+        sent_msgs.push_back(kMsgLocation);
+        rx_msgs.insert(rx_msgs.end(), {kMsgStartLocation, kMsgStopLocation});
+    }
 
     Iap2Builder ea;
     ea.add_u8(0, 1).add_string(1, "com.tesla.carplay.v1").add_u8(2, 0);
@@ -95,8 +100,9 @@ Iap2Frame Iap2WirelessBootstrap::build_wireless_identification(const Iap2Wireles
      .add_group(10, ea)
      .add_string(12, "en")
      .add_strings(13, {"en"})
-     .add_group(17, bt_transport)
-     .add_group(24, wifi_transport)
+     .add_group(17, bt_transport);
+    if (location) b.add_group(22, iap2_location_component());
+    b.add_group(24, wifi_transport)
      .add_group(30, rg);
     return b.build(kMsgIdentificationInfo);
 }

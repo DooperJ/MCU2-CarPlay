@@ -79,6 +79,7 @@ public:
         std::function<void(const std::string& id)> on_unblocked; // removed from the car: pair it again here
         std::function<void(const NowPlayingInfo&)> on_now_playing;
         std::function<void(const Bytes&)> on_artwork;
+        CarMotionSource motion; // optional, see Iap2CarPlayConfig
     };
 
     WirelessLink(const MfiAuth& mfi, AirPlayPairingStore& hap_store, AirPlayServerConfig cfg,

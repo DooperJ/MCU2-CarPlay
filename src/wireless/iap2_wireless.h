@@ -63,12 +63,14 @@ public:
     Iap2WirelessBootstrap(IByteStream& stream, const MfiAuth& mfi, const Iap2WirelessConfig& cfg);
 
     // Pure frame builders (public so offline unit tests can verify exact wire TLV layout).
-    static Iap2Frame build_wireless_identification(const Iap2WirelessConfig& cfg);
+    static Iap2Frame build_wireless_identification(const Iap2WirelessConfig& cfg, bool location = false);
     static Iap2Frame build_wifi_config(const Iap2WirelessConfig& cfg);
     static Iap2Frame build_wireless_carplay_start(const Iap2WirelessConfig& cfg);
-    // The same answers for the link inside the running session (IapTunnel).
+    // The same answers for the link inside the running session (IapTunnel). Only that one offers the car's
+    // position: the Bluetooth link is gone soon after the start, and the phone takes it from one link only.
     static Iap2WirelessFrames tunnel_frames(const Iap2WirelessConfig& cfg) {
-        return {build_wireless_identification(cfg), build_wifi_config(cfg), build_wireless_carplay_start(cfg)};
+        return {build_wireless_identification(cfg), build_wireless_identification(cfg, true), build_wifi_config(cfg),
+                build_wireless_carplay_start(cfg)};
     }
 
     // Runs until handoff sent (plus optional linger_after_handoff_ms), EOF, timeout, or cancel.

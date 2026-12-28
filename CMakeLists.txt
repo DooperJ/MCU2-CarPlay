@@ -92,6 +92,7 @@ add_library(carplay_core STATIC
     src/apple/mfi_auth.cpp
     src/apple/lockdown.cpp
     src/apple/iap2_link.cpp
+    src/apple/iap2_location.cpp
     src/apple/iap2_session.cpp
     src/airplay/hap_crypto.cpp
     src/airplay/rtsp.cpp
@@ -106,6 +107,7 @@ add_library(carplay_core STATIC
     src/audio/aac_decoder.cpp
     src/config/settings.cpp
     src/config/phone_book.cpp
+    src/tesla/car_location.cpp
     src/tesla/cover_store.cpp
     src/tesla/factory_bluetooth.cpp
     src/tesla/media_card.cpp

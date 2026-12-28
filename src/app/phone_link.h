@@ -28,6 +28,7 @@ public:
         std::string airplay_pubkey_hex;
         std::string airplay_source_version;
         std::function<bool()> carplay_active;
+        CarMotionSource motion; // optional, see Iap2CarPlayConfig
         std::function<void()> before_start; // optional; may block, on the link's own thread
         // Optional: may CarPlay start with this phone? While not, LinkPhase::Blocked is reported and
         // still_blocked asked every second; CarPlay goes on by itself afterwards.

@@ -439,6 +439,12 @@ void test_wireless_session() {
         wcfg.wifi_passphrase = "secret12";
         Iap2CarPlayConfig icfg;
         icfg.wireless = wireless::Iap2WirelessBootstrap::tunnel_frames(wcfg);
+        icfg.motion = [](CarMotion& m) {
+            m.gear = 'D';
+            m.wheel_speed_mps = 5;
+            m.at_ms = now_ms();
+            return true;
+        };
         std::mutex np_mu;
         std::string title;
         std::atomic<bool> cancel{false}, done{false};
@@ -451,7 +457,7 @@ void test_wireless_session() {
         Iap2LinkEngine link;
         Iap2CsmFramer framer;
         link.start(false, now_ms());
-        bool asked = false, identified = false;
+        bool asked = false, identified = false, sent_speed = false;
         int subscriptions = 0;
         const auto send = [&](const Iap2Frame& f) { link.send_control(Iap2CsmFramer::encode_frame(f.msg_id, f.payload), now_ms()); };
         CHECK(eventually([&] {
@@ -467,9 +473,19 @@ void test_wireless_session() {
                 for (const auto& f : framer.offer(ev->bytes.data(), ev->bytes.size())) {
                     CHECK(f.msg_id != 0xae03); // no power source update without a cable
                     if (f.msg_id == 0x1d01) {
-                        identified = f.payload == icfg.wireless->identification.payload;
+                        if (!sent_speed) {
+                            CHECK(f.payload == icfg.wireless->identification_with_location.payload);
+                            send(Iap2Builder().add_u16(0, 43).add_void(4).build(0xfffa));
+                        } else {
+                            identified = f.payload == icfg.wireless->identification.payload;
+                        }
                         send(Iap2Builder().build(0x1d02));
                         send(Iap2Builder().build(0xaa05));
+                    } else if (f.msg_id == 0xfffb) {
+                        const auto params = iap2_parse_params(f.payload);
+                        CHECK(iap2_param_string(*iap2_find_param(params, 0)).rfind("$PASCD,", 0) == 0);
+                        // A phone that does not take the car's position still gets the rest.
+                        if (!std::exchange(sent_speed, true)) send(Iap2Builder().add_void(22).build(0x1d03));
                     } else if (++subscriptions == 5) {
                         send(Iap2Builder().add_group(0, Iap2Builder().add_string(1, "晴天")).build(0x5001));
                     }
@@ -478,7 +494,7 @@ void test_wireless_session() {
             const Bytes out = link.take_output();
             if (!out.empty()) phone.send_iap(out);
             std::lock_guard<std::mutex> lk(np_mu);
-            return title == "晴天";
+            return identified && title == "晴天";
         }));
         CHECK(identified);
 

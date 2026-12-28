@@ -3,6 +3,7 @@
 #include "airplay/hid.h"
 #include "airplay/rtsp.h"
 #include "apple/iap2_link.h"
+#include "apple/iap2_location.h"
 #include "apple/mfi_auth.h"
 #include "apple/usbmux_tcp.h"
 #include "audio/audio_mixer.h"
@@ -12,6 +13,7 @@
 #include "common/plist_xml.h"
 #include "common/tlv8.h"
 #include "net/lwip_stack.h"
+#include "tesla/car_location.h"
 
 extern "C" {
 #include "usb/ncm_codec.h"
@@ -195,6 +197,116 @@ void test_iap2_csm() {
     CHECK(iap2_param_string(*iap2_find_param(params, 0)) == "fe80::2");
     CHECK(read_u32_be(iap2_find_param(params, 2)->payload.data()) == 7000);
     std::printf("[PASS] test_iap2_csm\n");
+}
+
+CarMotion::Fix some_fix() {
+    CarMotion::Fix f;
+    f.utc_ms = 1798477445000; // 2026-12-28 17:04:05
+    f.latitude = 31.5;
+    f.longitude = -121.25;
+    return f;
+}
+
+void test_nmea() {
+    // As a factory head unit was seen to send it.
+    CarMotion m;
+    m.at_ms = 17877757;
+    m.gear = 'P';
+    m.wheel_speed_mps = 0;
+    CHECK(nmea_wheel_speed(m) == "$PASCD,17877.757,C,P,0,1,0.00,0.000*6E\r\n");
+
+    CarMotion::Fix f = some_fix();
+    // What is not known stays empty: a zero would be taken for north, or for standing still.
+    CHECK(nmea_gga(f).rfind("$GPGGA,170405.00,3130.00000,N,12115.00000,W,1,,,,M,,M,,*", 0) == 0);
+    CHECK(nmea_rmc(f).rfind("$GPRMC,170405.00,A,3130.00000,N,12115.00000,W,,,281226,,,A*", 0) == 0);
+    f.latitude = -0.9999999999; // rounds to a whole degree, not to 60 minutes
+    f.longitude = 9.1;
+    f.satellites = 9;
+    f.hdop = 0.7;
+    f.altitude_m = -3.21;
+    f.speed_mps = 10;
+    f.course_deg = 359.97;
+    CHECK(nmea_gga(f).rfind("$GPGGA,170405.00,0100.00000,S,00906.00000,E,1,09,0.7,-3.2,M,,M,,*", 0) == 0);
+    CHECK(nmea_rmc(f).rfind("$GPRMC,170405.00,A,0100.00000,S,00906.00000,E,19.44,0.0,281226,,,A*", 0) == 0);
+    std::printf("[PASS] test_nmea\n");
+}
+
+void test_location_reporter() {
+    CarMotion m;
+    bool known = true;
+    int asked = 0;
+    const CarMotionSource read = [&](CarMotion& out) { ++asked; out = m; return known; };
+    const auto kinds = [](const std::vector<Iap2Frame>& frames) {
+        std::string s;
+        for (const auto& f : frames) {
+            CHECK(f.msg_id == 0xfffb);
+            const auto params = iap2_parse_params(f.payload);
+            s += iap2_param_string(*iap2_find_param(params, 0)).substr(1, 5) + " ";
+        }
+        return s;
+    };
+    LocationReporter r;
+    CHECK(!r.active() && r.poll(read, 1000).empty() && asked == 0); // the phone has not asked
+    r.start({});
+    CHECK(!r.active());
+
+    // Only what it asked for, at its pace, and nothing twice.
+    r.start(Iap2Builder().add_u16(0, 43).add_void(1).add_void(2).add_void(4).add_u32(0x8002, 3000).body());
+    m.fix = some_fix();
+    m.gear = 'D';
+    m.wheel_speed_mps = 12;
+    m.at_ms = 1000;
+    CHECK(kinds(r.poll(read, 1000)) == "GPGGA GPRMC PASCD ");
+    CHECK(r.poll(read, 1100).empty() && asked == 1);
+    CHECK(r.poll(read, 2000).empty() && asked == 2);
+    m.fix->utc_ms += 1000, m.at_ms = 2000;
+    CHECK(kinds(r.poll(read, 2200)) == "GPGGA PASCD ");
+    m.fix->utc_ms += 2000, m.at_ms = 4000;
+    CHECK(kinds(r.poll(read, 4200)) == "GPGGA GPRMC PASCD ");
+
+    m.fix.reset(); // a tunnel: the speed goes on
+    m.at_ms = 6000;
+    CHECK(kinds(r.poll(read, 6000)) == "PASCD ");
+    m.gear = 0;
+    m.at_ms = 8000;
+    CHECK(r.poll(read, 8000).empty());
+    known = false;
+    CHECK(r.poll(read, 9000).empty());
+    known = true;
+    m.fix = some_fix();
+    r.start(Iap2Builder().add_void(4).body()); // the wheel speed alone
+    CHECK(r.poll(read, 10000).empty());
+    r.stop();
+    CHECK(!r.active());
+    std::printf("[PASS] test_location_reporter\n");
+}
+
+void test_car_location() {
+    const auto car = [](const char* stamp, const char* again, const char* valid) {
+        return std::string("LOC_geoTimestamp=") + stamp + "\nLOC_geoValidFix=" + valid +
+               "\nLOC_geoLat=31.234567\nLOC_geoLon=121.456789\nagain=" + again +
+               "\nVAPI_vehicleSpeed=60\nVAPI_shiftState=\"D\"\nLOC_geoSpd=26.8\nLOC_geoHdg=90.5\n"
+               "LOC_geoUsingTrueHeading=true\nLOC_geoElv=<invalid>\nLOC_geoHDOP=0.8\nLOC_geoSatellitesInUse=11\n";
+    };
+    CarLocationParser p;
+    // The first one may be left over from before the car went into the garage.
+    CarMotion m = p.parse(car("1798477445", "1798477445", "true"), 1000);
+    CHECK(!m.fix && m.gear == 'D' && std::fabs(m.wheel_speed_mps - 26.8224) < 1e-6 && m.at_ms == 1000);
+    m = p.parse(car("1798477446", "1798477446", "true"), 2000);
+    CHECK(m.fix && m.fix->utc_ms == 1798477446000 && m.fix->latitude == 31.234567 && m.fix->longitude == 121.456789);
+    CHECK(m.fix->course_deg == 90.5 && m.fix->satellites == 11 && std::isnan(m.fix->altitude_m));
+    CHECK(!p.parse(car("1798477447", "1798477448", "true"), 3000).fix);  // changed while it was read
+    CHECK(!p.parse(car("1798477448", "1798477448", "false"), 4000).fix); // no satellites
+    CHECK(p.parse(car("1798477449", "1798477449", "true"), 5000).fix);
+    CHECK(p.parse(car("1798477449", "1798477449", "true"), 7000).fix);
+    m = p.parse(car("1798477449", "1798477449", "true"), 9000); // stuck
+    CHECK(!m.fix && m.gear == 'D');
+    // Not the car, or its interface is still starting.
+    m = p.parse("", 10000);
+    CHECK(!m.fix && m.gear == 0 && std::isnan(m.wheel_speed_mps));
+    m = p.parse("VAPI_vehicleSpeed=<invalid>\nVAPI_shiftState=<invalid>\n", 11000);
+    CHECK(m.gear == 0 && std::isnan(m.wheel_speed_mps));
+    std::printf("[PASS] test_car_location\n");
 }
 
 void test_iap2_retransmit_timer() {
@@ -744,6 +856,9 @@ int main() {
     test_hap_pair_verify_and_cipher();
     test_iap2_csm();
     test_iap2_retransmit_timer();
+    test_nmea();
+    test_location_reporter();
+    test_car_location();
     test_usbmux_concurrent_send();
     test_audio_mixer_ducking();
     test_audio_mixer_drift_and_priming();

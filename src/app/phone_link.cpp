@@ -131,6 +131,7 @@ bool PhoneLink::run_iap2(UsbmuxHost& mux, const UsbDeviceInfo& info, const Param
     icfg.airplay_source_version = params.airplay_source_version;
     icfg.device_identifier = info.ncm_mac_str;
     icfg.carplay_active = params.carplay_active;
+    icfg.motion = params.motion;
 
     Iap2SessionRunner runner(*carkit->carkit_stream, mfi_, icfg);
     runner.set_callbacks(

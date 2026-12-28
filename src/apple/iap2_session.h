@@ -1,6 +1,7 @@
 #pragma once
 
 #include "apple/iap2_link.h"
+#include "apple/iap2_location.h"
 #include "apple/iap2_stream.h"
 #include "apple/mfi_auth.h"
 
@@ -27,6 +28,7 @@ struct NowPlayingInfo {
 // What a phone on Wi-Fi is told instead of the USB answers (see Iap2WirelessBootstrap).
 struct Iap2WirelessFrames {
     Iap2Frame identification;
+    Iap2Frame identification_with_location;
     Iap2Frame wifi_config;
     Iap2Frame carplay_start;
 };
@@ -45,11 +47,12 @@ struct Iap2CarPlayConfig {
     std::string airplay_source_version = "366.0";
     std::string device_identifier; // NCM MAC
     std::function<bool()> carplay_active; // optional: a CarPlay session is running right now
+    CarMotionSource motion; // optional: offers the phone the position and speed of the car
     std::optional<Iap2WirelessFrames> wireless; // set for the tunnel inside a wireless session
 };
 
 // The iAP2 control session next to a running CarPlay session, over the cable or the wireless tunnel:
-// identification, authentication, song information and artwork.
+// identification, authentication, song information and artwork, the car's position.
 class Iap2SessionRunner {
 public:
     using NowPlayingCb = std::function<void(const NowPlayingInfo&)>;
@@ -75,6 +78,8 @@ private:
     void ft_reply(uint8_t id, uint8_t kind);
     void ft_expect(int id);
 
+    void send_identification();
+    void handle_rejection(const Bytes& payload);
     Iap2Frame build_identification() const;
     Iap2Frame build_carplay_start() const;
 
@@ -87,6 +92,9 @@ private:
     ReadyCb on_ready_;
     NowPlayingCb on_now_playing_;
     ArtworkCb on_artwork_;
+
+    LocationReporter location_;
+    bool offer_location_ = false;
 
     bool identified_ = false;
     bool authenticated_ = false;
