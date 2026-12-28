@@ -19,8 +19,10 @@ inline constexpr FeedbackKind kFeedbackKinds[] = {
 inline constexpr int kFeedbackKindCount = 6;
 
 struct FeedbackResult {
-    enum class Log { Sent, Full, Again, Missing };
+    enum class Log { Sent, Full, Missing };
+    enum class Refused { No, Car, Full }; // one report per car and day; too many from others
     bool ok = false;
+    Refused refused = Refused::No;
     std::string number; // to be quoted by the user
     Log log = Log::Missing;
 };

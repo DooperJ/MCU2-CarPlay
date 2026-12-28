@@ -19,11 +19,11 @@ FeedbackResult parse_feedback(const std::string& output) {
     std::istringstream words(last);
     std::string ok, number, log;
     words >> ok >> number >> log;
+    if (ok == "refused") r.refused = number == "car" ? FeedbackResult::Refused::Car : FeedbackResult::Refused::Full;
     if (ok != "ok" || number.empty() || number.size() > 8) return r;
     r.ok = true;
     r.number = number;
-    r.log = log == "sent" ? FeedbackResult::Log::Sent : log == "full" ? FeedbackResult::Log::Full
-          : log == "again" ? FeedbackResult::Log::Again : FeedbackResult::Log::Missing;
+    r.log = log == "sent" ? FeedbackResult::Log::Sent : log == "full" ? FeedbackResult::Log::Full : FeedbackResult::Log::Missing;
     return r;
 }
 
@@ -50,6 +50,7 @@ void FeedbackSender::send(const std::string& kind, const std::string& link) {
         const FeedbackResult r = parse_feedback(out);
         if (r.ok) LOGI(kTag, "report %s taken, logs: %s", r.number.c_str(),
                        r.log == FeedbackResult::Log::Sent ? "sent" : r.log == FeedbackResult::Log::Missing ? "not sent" : "not wanted today");
+        else if (r.refused != FeedbackResult::Refused::No) LOGI(kTag, "no more reports today");
         else LOGW(kTag, "report not sent: %s", out.c_str());
         std::lock_guard<std::mutex> lk(shared->mu);
         shared->busy = false;

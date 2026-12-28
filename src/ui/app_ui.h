@@ -176,7 +176,7 @@ private:
                    scroll == o.scroll && advanced_open == o.advanced_open &&
                    feedback_offered == o.feedback_offered && feedback_open == o.feedback_open &&
                    feedback_kind == o.feedback_kind && report == o.report &&
-                   report_result.number == o.report_result.number && report_result.log == o.report_result.log &&
+                   report_result.number == o.report_result.number && report_result.log == o.report_result.log && report_result.refused == o.report_result.refused &&
                    status_open == o.status_open && can_apply == o.can_apply && full_available == o.full_available &&
                    hint == o.hint && status == o.status;
         }
@@ -192,6 +192,7 @@ private:
     const HitBox* find_hit_locked(float x, float y) const;
     void close_locked();
     void reset_feedback_locked();
+    bool refused_locked() const { return report_ == Report::Failed && report_result_.refused != FeedbackResult::Refused::No; }
 
     struct PanelLayout {
         std::vector<HitBox> hits;

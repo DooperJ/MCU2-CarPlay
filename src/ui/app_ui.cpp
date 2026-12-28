@@ -474,7 +474,7 @@ void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
                 report_ = Report::Choosing;
                 break;
             case Hit::SendFeedback:
-                if (feedback_kind_ < 0 || report_ == Report::Sending || report_ == Report::Taken) break;
+                if (feedback_kind_ < 0 || report_ == Report::Sending || report_ == Report::Taken || refused_locked()) break;
                 report_ = Report::Sending;
                 feedback = kFeedbackKinds[feedback_kind_].name;
                 todo = Todo::Feedback;
@@ -1443,6 +1443,7 @@ AppUi::PanelLayout AppUi::draw_panel(const PanelView& v) {
     if (v.feedback_offered) {
         const float tile_h = 66 * u, gap = 12 * u, line = 28 * u, button_h = 70 * u;
         const bool sending = v.report == Report::Sending, taken = v.report == Report::Taken;
+        const bool refused = v.report == Report::Failed && v.report_result.refused != FeedbackResult::Refused::No;
         const RectF r = fold_card("问题反馈", v.feedback_open, 2 * tile_h + gap + 2 * line + button_h + 62 * u,
                                   sending ? "正在上传" : "", kTextDim, Hit::ToggleFeedback);
         if (v.feedback_open) {
@@ -1465,9 +1466,12 @@ AppUi::PanelLayout AppUi::draw_panel(const PanelView& v) {
                 first = "反馈已收到，编号 " + v.report_result.number;
                 second = v.report_result.log == Log::Sent ? "谢谢，追问进展时请提供这个编号"
                        : v.report_result.log == Log::Full ? "今天的日志名额已满，这次只提交了问题类型"
-                       : v.report_result.log == Log::Again ? "今天已收过这台车的日志，这次只提交了问题类型"
-                                                          : "日志没有传上去，这次只提交了问题类型";
+                                                         : "日志没有传上去，这次只提交了问题类型";
                 color = kGreen;
+            } else if (refused) {
+                first = v.report_result.refused == FeedbackResult::Refused::Car ? "今天已经反馈过了" : "今天的反馈已满";
+                second = v.report_result.refused == FeedbackResult::Refused::Car ? "每台车每天可以反馈一次，请明天再试" : "请明天再试";
+                color = kAmber;
             } else if (v.report == Report::Failed) {
                 first = "暂时传不上去";
                 second = "请检查车机网络，稍后再试";
@@ -1478,11 +1482,11 @@ AppUi::PanelLayout AppUi::draw_panel(const PanelView& v) {
             ry += 2 * line + 14 * u;
 
             const RectF b{x, ry, width, button_h};
-            const bool can = v.feedback_kind >= 0 && !sending && !taken;
+            const bool can = v.feedback_kind >= 0 && !sending && !taken && !refused;
             if (!can) c.round_rect(b, b.h / 2, kTileInset);
             else if (pressed(Hit::SendFeedback, 0)) c.round_rect(b, b.h / 2, kAccentTo);
             else c.round_rect(b, b.h / 2, kAccentFrom, kAccentTo);
-            c.text(font_, sending ? "正在上传…" : taken ? "已提交" : v.feedback_kind < 0 ? "请先选择问题类型" : "确认上传",
+            c.text(font_, sending ? "正在上传…" : taken ? "已提交" : refused ? "明天再试" : v.feedback_kind < 0 ? "请先选择问题类型" : "确认上传",
                    b.cx(), b.cy() + 9 * u, 25 * u, can ? kText : kTextOff, false, Canvas::Align::Center);
             hits.push_back({b, Hit::SendFeedback, 0, true});
         }

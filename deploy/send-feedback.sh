@@ -4,7 +4,8 @@
 #
 #   send-feedback.sh <connect|sound|call|picture|touch|other> <carplayd version> <wired|wireless|none>
 #
-# The last line of the output is the result: "ok <number> <sent|full|again|nolog>" or "failed".
+# The last line of the output is the result: "ok <number> <sent|full|nolog>",
+# "refused car" (one report per car and day), "refused full" or "failed".
 set -u
 PATH=$PATH:/sbin:/usr/sbin:/usr/local/bin:/usr/bin:/bin; export PATH LC_ALL=C
 
@@ -13,7 +14,10 @@ STATE="${STATE:-/home/thirdparty/carplay/state}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 umask 077
 
-# Only so that one car does not use up the places for logs: random, says nothing about the car.
+DAY="$(TZ=CST-8 date +%Y-%m-%d)" # the server counts in Beijing time
+[ "$(cat "$STATE/feedback_day" 2>/dev/null)" != "$DAY" ] || { echo "refused car"; exit 0; }
+
+# Only so that one car sends one report a day: random, says nothing about the car.
 CAR="$(cat "$STATE/feedback_id" 2>/dev/null)"
 if [ "${#CAR}" != 16 ]; then
     CAR="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
@@ -25,7 +29,11 @@ ANSWER="$(curl -sS -f --connect-timeout 10 -m 20 --data-urlencode "kind=$1" --da
     --data-urlencode "car=$CAR" "$URL/v1/reports")" || { echo failed; exit 1; }
 value() { printf '%s\n' "$ANSWER" | sed -n "s/^$1=\([0-9A-Za-z]*\)\$/\1/p" | head -1; }
 ID="$(value id)"; LOG="$(value log)"; TOKEN="$(value token)"
+NO="$(value refused)"
+[ "$NO" != car ] || echo "$DAY" > "$STATE/feedback_day"
+[ -z "$NO" ] || { echo "refused $NO"; exit 0; }
 [ -n "$ID" ] || { echo failed; exit 1; }
+echo "$DAY" > "$STATE/feedback_day"
 
 if [ "$LOG" = yes ]; then
     LOG=nolog

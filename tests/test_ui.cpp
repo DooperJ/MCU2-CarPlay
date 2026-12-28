@@ -1173,6 +1173,9 @@ void test_feedback() {
     CHECK(sent.ok && sent.number == "A7K2" && sent.log == FeedbackResult::Log::Sent);
     CHECK(full.ok && full.log == FeedbackResult::Log::Full);
     CHECK(parse_feedback("ok B3C4 nolog").log == FeedbackResult::Log::Missing);
+    const FeedbackResult again = parse_feedback("refused car\n"), busy = parse_feedback("refused full\n");
+    CHECK(!again.ok && again.refused == FeedbackResult::Refused::Car);
+    CHECK(!busy.ok && busy.refused == FeedbackResult::Refused::Full);
     CHECK(!parse_feedback("curl: (6) no host\nfailed\n").ok && !parse_feedback("").ok && !parse_feedback("ok").ok);
 
     const int sizes[][2] = {{1180, 1040}, {1920, 1100}, {1180, 980}};
@@ -1213,6 +1216,13 @@ void test_feedback() {
         x.tap(Hit::FeedbackKind, 0); // another problem
         x.tap(Hit::SendFeedback);
         CHECK(x.reports.size() == 3 && x.reports[2] == "connect");
+        x.ui.feedback_done(again); // had its report today
+        shot("refused");
+        x.tap(Hit::SendFeedback);
+        CHECK(x.reports.size() == 3);
+        x.tap(Hit::FeedbackKind, 3);
+        x.tap(Hit::SendFeedback);
+        CHECK(x.reports.size() == 4);
         // The answer comes while the drawer is closed: shown the next time, forgotten after that.
         x.ui.close_panel();
         x.settle();
