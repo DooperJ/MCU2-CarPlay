@@ -103,6 +103,21 @@ void AppUi::set_saved_settings(const Settings& s) {
     draft_ = s;
 }
 
+void AppUi::set_fullscreen(bool full) {
+    std::lock_guard<std::mutex> lk(mu_);
+    saved_.fullscreen = draft_.fullscreen = full;
+}
+
+bool AppUi::can_go_fullscreen() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return saved_.fullscreen_on && full_available_;
+}
+
+void AppUi::set_fullscreen_available(bool on) {
+    std::lock_guard<std::mutex> lk(mu_);
+    full_available_ = on;
+}
+
 void AppUi::set_phase(LinkPhase p) {
     std::lock_guard<std::mutex> lk(mu_);
     phase_ = p;
@@ -328,7 +343,8 @@ void AppUi::move_locked(float x, float y) {
 }
 
 void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
-    enum class Todo { None, Apply, Forget, Pair, Connect, WifiOn } todo = Todo::None;
+    enum class Todo { None, Apply, Forget, Pair, Connect, WifiOn, Layout } todo = Todo::None;
+    bool full_on = false, full = false;
     Settings apply_settings;
     PairedPhone forget;
     bool pair_on = false;
@@ -378,6 +394,19 @@ void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
                 break;
             case Hit::Done: close_locked(); break;
             case Hit::CloseNote: slow_wifi_closed_ = slow_wifi_; break;
+            case Hit::FullscreenOn: // at once, like the next one
+                full_on = saved_.fullscreen_on = draft_.fullscreen_on = index == 1;
+                if (!full_on) saved_.fullscreen = draft_.fullscreen = false;
+                full = saved_.fullscreen;
+                todo = Todo::Layout;
+                break;
+            case Hit::Layout: // at once, the other changes still wait for "save"
+                if (full_available_ && saved_.fullscreen_on && saved_.fullscreen != (index == 1)) {
+                    full_on = saved_.fullscreen_on;
+                    full = saved_.fullscreen = draft_.fullscreen = index == 1;
+                    todo = Todo::Layout;
+                }
+                break;
             case Hit::Connection:
                 draft_.connection = index == 1 ? ConnectionMode::PreferWired : ConnectionMode::WiredOnly;
                 break;
@@ -467,6 +496,7 @@ void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
     }
     if (todo == Todo::Pair && actions_.pair_wireless) actions_.pair_wireless(pair_on);
     if (todo == Todo::Connect && actions_.connect_wireless) actions_.connect_wireless();
+    if (todo == Todo::Layout && actions_.set_fullscreen) actions_.set_fullscreen(full_on, full);
     if (todo == Todo::WifiOn && actions_.switch_wifi_on) actions_.switch_wifi_on();
     if (todo == Todo::Apply && actions_.apply) {
         const ApplyResult r = actions_.apply(apply_settings);
@@ -520,6 +550,7 @@ AppUi::PanelView AppUi::panel_view_locked(int w, int h, uint64_t now) const {
     v.session = session_link_;
     v.can_apply = draft_ != saved_ && (!in_call_ || !interrupts_locked());
     v.hint = hint_locked(now);
+    v.full_available = full_available_;
     v.status.push_back({"状态", session_active_ ? "已连接" : (phone_connected_locked() ? "正在连接" : "未连接")});
     if (session_active_) {
         v.status.push_back({"手机", display_name(session_phone_)});
@@ -543,10 +574,11 @@ AppUi::Frame AppUi::prepare(int win_w, int win_h, bool has_video, uint64_t now) 
     }
     const bool settled = now - size_since_ >= kResizeSettleMs;
 
+    const float inset = static_cast<float>(top_inset(win_w, win_h)); // the car's status bar lies there
     const float margin = std::clamp(win_h * 0.02f, 10.0f, 24.0f);
     const int panel_w = static_cast<int>(std::min(std::clamp(win_w * 0.42f, 480.0f, 560.0f),
                                                   win_w - 2 * margin));
-    const int panel_h = static_cast<int>(win_h - 2 * margin);
+    const int panel_h = static_cast<int>(win_h - inset - 2 * margin);
 
     PageView page;
     PanelView panel;
@@ -603,7 +635,7 @@ AppUi::Frame AppUi::prepare(int win_w, int win_h, bool has_video, uint64_t now) 
             out.alert_changed = true;
         }
         out.alert = &alert_canvas_;
-        out.alert_rect = {std::round((win_w - alert_canvas_.width()) / 2.0f), std::round(margin * 1.5f),
+        out.alert_rect = {std::round((win_w - alert_canvas_.width()) / 2.0f), std::round(inset + margin * 1.5f),
                           static_cast<float>(alert_canvas_.width()), static_cast<float>(alert_canvas_.height())};
     } else if (!drawn_alert_.empty()) {
         drawn_alert_.clear();
@@ -678,7 +710,7 @@ AppUi::Frame AppUi::prepare(int win_w, int win_h, bool has_video, uint64_t now) 
     const float e = ease_out(panel_pos_);
     out.dim = 0.45f * e;
     out.panel = &panel_canvas_;
-    out.panel_rect = {std::round(win_w - (panel_canvas_.width() + margin) * e), std::round(margin),
+    out.panel_rect = {std::round(win_w - (panel_canvas_.width() + margin) * e), std::round(inset + margin),
                       static_cast<float>(panel_canvas_.width()), static_cast<float>(panel_canvas_.height())};
     std::lock_guard<std::mutex> lk(mu_);
     panel_rect_ = out.panel_rect;
@@ -1031,7 +1063,7 @@ std::vector<AppUi::HitBox> AppUi::draw_page(const PageView& v, std::vector<Dot>&
     }
     const float icon = fs, pad = bh * 0.42f, gap = fs * 0.5f;
     const float bw = pad * 2 + icon + gap + font_.measure("设置", fs);
-    const RectF btn{w - bw - 32 * s, 32 * s, bw, bh};
+    const RectF btn{w - bw - 32 * s, top_inset(v.w, v.h) + 32 * s, bw, bh};
     const Color fill = kButton;
     c.round_rect(btn, bh / 2, fill);
     c.round_rect_stroke(btn, bh / 2, 1.5f, kText.alpha(0.10f));
@@ -1141,6 +1173,30 @@ AppUi::PanelLayout AppUi::draw_panel(const PanelView& v) {
         }
         y += 88 * k;
     };
+    // Takes effect with the tap, unlike everything below.
+    section("全屏显示");
+    {
+        const bool on = v.draft.fullscreen_on;
+        const RectF r{pad, y, inner, (on ? 176 : 88) * u};
+        const RectF head{r.x, r.y, r.w, 88 * u};
+        c.round_rect(r, 18 * u, kTile);
+        if (pressed(Hit::FullscreenOn, on ? 0 : 1)) c.round_rect(head, 18 * u, kTilePressed);
+        c.text(font_, "使用全屏", r.x + 22 * u, r.y + 39 * u, 26 * u, kText);
+        c.text(font_, !v.full_available ? "重启中控屏后可用" : "三指左滑进入，右滑返回卡片", r.x + 22 * u, r.y + 69 * u,
+               18 * u, kTextDim);
+        toggle(c, {r.right() - 98 * u, r.y + 22 * u, 76 * u, 44 * u}, on);
+        hits.push_back({head, Hit::FullscreenOn, on ? 0 : 1, true});
+        if (on) {
+            const int next = v.draft.fullscreen ? 0 : 1;
+            const RectF b{r.x + 16 * u, r.y + 94 * u, r.w - 32 * u, 66 * u};
+            c.round_rect(b, b.h / 2, pressed(Hit::Layout, next) ? kRaisedPressed : kRaised);
+            c.text(font_, next ? "进入全屏" : "返回卡片", b.cx(), b.cy() + 9 * u, 25 * u,
+                   v.full_available ? kText : kTextOff, false, Canvas::Align::Center);
+            hits.push_back({b, Hit::Layout, next, true});
+        }
+        y = r.bottom() + 24 * u;
+    }
+
     section("连接方式");
     pair(pad, inner, false, Hit::Connection, {0, 1}, v.draft.connection == ConnectionMode::WiredOnly,
          {"仅有线", "优先有线"}, {"插数据线才连接", "没插线时自动无线"});

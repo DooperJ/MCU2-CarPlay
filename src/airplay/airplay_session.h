@@ -28,6 +28,7 @@ struct AirPlayViewArea {
     int height = 0;
     int origin_x = 0;
     int origin_y = 0;
+    int safe_top = 0; // covered by the car: pictures may go there, controls may not
 };
 
 struct AirPlayServerConfig {
@@ -47,7 +48,7 @@ struct AirPlayServerConfig {
     bool microphone = true;
     std::vector<AirPlayViewArea> view_areas = {
         {kViewAreas[0].w, kViewAreas[0].h, 0, 0},
-        {kViewAreas[1].w, kViewAreas[1].h, 0, 0},
+        {kViewAreas[1].w, kViewAreas[1].h, 0, 0, kStatusBarHeight},
         {kViewAreas[2].w, kViewAreas[2].h, 0, 0},
     };
     int initial_view_area = kViewAreaCard;

@@ -1,12 +1,13 @@
 #!/bin/sh
 # CarPlay Native Menu Icon Bind-Mount Helper
-# Persists static manifest/icon under /home/thirdparty/carplay/webapp/tesla.carplay/
+# Persists static manifest/icon under /home/thirdparty/carplay/webapp/
 # Stages combined web-apps into /run/thirdparty/carplay/web-apps/ (tmpfs) and bind-mounts.
 # Zero writes to read-only SquashFS rootfs; cold reboot reverts cleanly to stock.
 
 set -eu
 
-PERSIST_APP="/home/thirdparty/carplay/webapp/tesla.carplay"
+PERSIST_ROOT="/home/thirdparty/carplay/webapp"
+APPS="tesla.carplay tesla.carplayfull" # the card with the menu icon, and the hidden full screen window
 STAGE_ROOT="/run/thirdparty/carplay"
 STAGE_DIR="$STAGE_ROOT/web-apps"
 TARGET="/usr/tesla/UI/assets/web-apps"
@@ -33,23 +34,27 @@ do_mount() {
     NO_RESTART=0
     if [ "${1:-}" = "--no-restart" ]; then NO_RESTART=1; fi
 
-    if [ ! -f "$PERSIST_APP/webapp.json" ] || [ ! -f "$PERSIST_APP/config" ]; then
-        echo "[carplay-webapp] ERROR: Missing assets in $PERSIST_APP" >&2
-        exit 1
-    fi
+    for app in $APPS; do
+        if [ ! -f "$PERSIST_ROOT/$app/webapp.json" ] || [ ! -f "$PERSIST_ROOT/$app/config" ]; then
+            echo "[carplay-webapp] ERROR: Missing assets in $PERSIST_ROOT/$app" >&2
+            exit 1
+        fi
+    done
 
     if is_mounted; then
-        echo "[carplay-webapp] Updating tesla.carplay in-place on existing bind-mount at $TARGET (preserving siblings)..."
-        rm -rf "$TARGET/tesla.carplay.new"
-        cp -a "$PERSIST_APP" "$TARGET/tesla.carplay.new"
-        chmod -R a+rX "$TARGET/tesla.carplay.new"
-        rm -rf "$TARGET/tesla.carplay"
-        mv "$TARGET/tesla.carplay.new" "$TARGET/tesla.carplay"
+        echo "[carplay-webapp] Updating $APPS in-place on existing bind-mount at $TARGET (preserving siblings)..."
+        for app in $APPS; do
+            rm -rf "$TARGET/$app.new"
+            cp -a "$PERSIST_ROOT/$app" "$TARGET/$app.new"
+            chmod -R a+rX "$TARGET/$app.new"
+            rm -rf "$TARGET/$app"
+            mv "$TARGET/$app.new" "$TARGET/$app"
+        done
     else
         rm -rf "$STAGE_DIR"
         mkdir -p "$STAGE_DIR"
         cp -a "$TARGET/." "$STAGE_DIR/"
-        cp -a "$PERSIST_APP" "$STAGE_DIR/tesla.carplay"
+        for app in $APPS; do cp -a "$PERSIST_ROOT/$app" "$STAGE_DIR/$app"; done
         chmod -R a+rX "$STAGE_DIR"
 
         mount --bind "$STAGE_DIR" "$TARGET"
@@ -77,7 +82,7 @@ do_status() {
     else
         echo "MOUNTED: no"
     fi
-    ls -la "$TARGET/tesla.carplay" 2>/dev/null || true
+    ls -la "$TARGET"/tesla.carplay* 2>/dev/null || true
     ls -la /opt/games/run/i2v/*carplay* 2>/dev/null || true
 }
 

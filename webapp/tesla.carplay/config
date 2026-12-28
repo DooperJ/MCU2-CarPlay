@@ -23,9 +23,9 @@ export CHROMIUM_CONFIG_SANDBOX_PROFILE="chromium-nointernet"
 if [[ ! -f "/run/thirdparty/carplay/use-chromium" ]] \
    && [[ -x "/run/thirdparty/carplay/carplay-shell" ]]; then
     if [[ "$0" == "./control/c" || "$0" == *"/control/c" ]]; then
-        /run/thirdparty/carplay/carplay-shell --notify wake >/dev/null 2>&1 || true
+        /run/thirdparty/carplay/carplay-shell --notify wake --name "${CHROMIUM_CONFIG_X11_WINDOW_NAME}" >/dev/null 2>&1 || true
     elif [[ "$0" == "./control/p" || "$0" == *"/control/p" ]]; then
-        /run/thirdparty/carplay/carplay-shell --notify pause >/dev/null 2>&1 || true
+        /run/thirdparty/carplay/carplay-shell --notify pause --name "${CHROMIUM_CONFIG_X11_WINDOW_NAME}" >/dev/null 2>&1 || true
     elif [[ "$0" == "./run" || "$0" == *"/chromium/run" ]] && [[ "$PWD" == *"/chromium" ]]; then
         echo "tesla.carplay: launching lightweight native carplay-shell (skipping Chromium)"
         # Keep stock chromium-input lifecycle intact for QtCar's ExternalDirectTouchView

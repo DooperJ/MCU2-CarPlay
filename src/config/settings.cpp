@@ -66,11 +66,16 @@ Settings load_settings(const std::string& path) {
         } else if (key == "bg_render") {
             if (val == "on" || val == "1" || val == "true") s.bg_render = true;
             else if (val == "off" || val == "0" || val == "false") s.bg_render = false;
+        } else if (key == "window") {
+            s.fullscreen = (val == "full");
+        } else if (key == "fullscreen") {
+            s.fullscreen_on = (val == "on");
         } else if (key == "media_panel") {
             if (val == "on" || val == "1" || val == "true") s.media_panel = true;
             else if (val == "off" || val == "0" || val == "false") s.media_panel = false;
         }
     }
+    if (!s.fullscreen_on) s.fullscreen = false;
     return s;
 }
 
@@ -81,6 +86,8 @@ bool save_settings(const std::string& path, const Settings& s) {
     out += "fps=" + std::to_string(s.fps) + "\n";
     out += std::string("codec=") + (s.hevc ? "h265" : "h264") + "\n";
     out += std::string("bg_render=") + (s.bg_render ? "on" : "off") + "\n";
+    out += std::string("fullscreen=") + (s.fullscreen_on ? "on" : "off") + "\n";
+    out += std::string("window=") + (s.fullscreen ? "full" : "card") + "\n";
     out += std::string("media_panel=") + (s.media_panel ? "on" : "off") + "\n";
     return write_file_atomic(path, out);
 }

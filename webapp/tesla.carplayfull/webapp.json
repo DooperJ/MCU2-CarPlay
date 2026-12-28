@@ -1,0 +1,31 @@
+{
+    "tesla.carplayfull":
+    {
+        "title": "CarPlay Full",
+        "url": "about:blank",
+        "allowedUrls": [
+            "^about:blank$"
+        ],
+        "platforms": [ "ice", "infoz" ],
+        "regions": [ "CN" ],
+        "useBrowserDeepLink": false,
+        "showLoading": false,
+        "iconImage": "./icon_carplay.png",
+        "buttonImage": "./loading_carplay.png",
+        "showInLauncher": false,
+        "allowInDrive": true,
+        "allowedWithBaseConnectivity": true,
+        "audioChannelName": "carplay",
+        "canMaximizeAppWindow": true,
+        "showAppWindowTopBar": false,
+        "appWindowDefaultOpensToMaximized": true,
+        "appWindowLockAsMaximized": true,
+        "bottombarAnimationAllowed": false,
+        "verticalOffsetForTopAppWindowBar": 0,
+        "zoom": {
+            "default": 0.0
+        },
+        "appSignalsLoadingFinished": false,
+        "loadingTransitionMsBeforeShow": 0
+    }
+}

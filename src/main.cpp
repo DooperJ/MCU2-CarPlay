@@ -142,11 +142,11 @@ int main(int argc, char** argv) {
     PhoneBook phone_book(state_dir);
 
     LOGI(kTag, "carplayd " CARPLAY_VERSION);
-    LOGI(kTag, "Starting carplayd (audio=%s wireless=%d size=%d fps=%d hevc=%d bg_render=%d media_panel=%d mic=%d panel=%d headless=%d)",
+    LOGI(kTag, "Starting carplayd (audio=%s wireless=%d size=%d fps=%d hevc=%d bg_render=%d full=%d media_panel=%d mic=%d panel=%d headless=%d)",
          audio_mode == AudioMode::Media1 ? "media1" : "media0",
          settings.connection == ConnectionMode::PreferWired ? 1 : 0,
          settings.size_level, settings.fps, settings.hevc ? 1 : 0,
-         settings.bg_render ? 1 : 0, settings.media_panel ? 1 : 0,
+         settings.bg_render ? 1 : 0, settings.fullscreen ? 1 : 0, settings.media_panel ? 1 : 0,
          use_mic ? 1 : 0, use_media_panel ? 1 : 0, headless ? 1 : 0);
 
     // 1. Load Offline MFi 3.0 credentials
@@ -252,11 +252,30 @@ int main(int argc, char** argv) {
         actions.pair_wireless = [&](bool on) { wireless->set_pairing(on); };
         actions.connect_wireless = [&] { wireless->connect_now(); };
         actions.switch_wifi_on = [&] { wireless->switch_wifi_on(); };
+        const auto save_window_mode = [&](bool allowed, bool full) {
+            std::lock_guard<std::mutex> lk(settings_mu);
+            settings.fullscreen_on = allowed;
+            settings.fullscreen = full;
+            save_settings(settings_path, settings);
+            LOGI(kTag, "window mode: %s (full screen %s)", full ? "full screen" : "card", allowed ? "on" : "off");
+        };
+        actions.set_fullscreen = [&, save_window_mode](bool allowed, bool full) {
+            save_window_mode(allowed, full);
+            if (touch) touch->set_swipes(allowed);
+            renderer->set_fullscreen(full);
+        };
         ui = std::make_unique<AppUi>(font_path, std::move(actions));
         ui->set_saved_settings(settings);
 
         renderer = std::make_unique<EglRenderer>(geom_file, *ui, shell_sock);
         renderer->set_bg_render(settings.bg_render);
+        renderer->set_fullscreen(settings.fullscreen);
+        renderer->set_mode_callbacks(
+            [&, save_window_mode](bool full) {
+                save_window_mode(true, full);
+                ui->set_fullscreen(full);
+            },
+            [&] { ui->show_alert("没有切换成功，请再试一次"); });
         decoder.set_callbacks(show_frame, nullptr);
         decoder.start();
         renderer->start();
@@ -428,7 +447,26 @@ int main(int argc, char** argv) {
             [&](const std::vector<HidTouchContact>& contacts) { ui->on_touch(contacts); },
             [&](const HidTouchContact& c) { return ui->on_note(c); });
         touch = std::make_unique<TouchInput>(touch_dev, *renderer,
-            [&](const std::vector<HidTouchContact>& contacts) { touch_router->route(contacts); });
+            [&](const std::vector<HidTouchContact>& contacts) { touch_router->route(contacts); },
+            [&](bool left) {
+                if (left && !ui->can_go_fullscreen()) {
+                    ui->show_alert("重启一次中控屏后才能使用全屏");
+                    return;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(settings_mu);
+                    if (settings.fullscreen == left) return;
+                    settings.fullscreen = left;
+                    save_settings(settings_path, settings);
+                }
+                LOGI(kTag, "three fingers: %s", left ? "full screen" : "card");
+                ui->set_fullscreen(left);
+                renderer->set_fullscreen(left);
+            });
+        {
+            std::lock_guard<std::mutex> lk(settings_mu);
+            touch->set_swipes(settings.fullscreen_on);
+        }
         touch->start();
     }
 

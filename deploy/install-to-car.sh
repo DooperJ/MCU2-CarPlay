@@ -33,12 +33,12 @@ fi
 # Everything is staged here first, exactly as it will lie in /home/thirdparty/carplay/.
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-mkdir -p "$WORK/bin" "$WORK/mfi" "$WORK/scripts" "$WORK/webapp/tesla.carplay"
+mkdir -p "$WORK/bin" "$WORK/mfi" "$WORK/scripts" "$WORK/webapp"
 strip -o "$WORK/bin/carplayd" "$BIN"
 strip -o "$WORK/bin/carplay-shell" "$SHELL_BIN"
 cp "$MFI_DIR/certificate.p7b" "$MFI_DIR/identity.pk8" "$WORK/mfi/"
 cp "$SCRIPT_DIR"/{mount-webapp,start-carplay,stop-carplay,collect-logs}.sh "$SCRIPT_DIR/bsa-kafel-overlay/bsa-dg-overlay.sh" "$WORK/scripts/"
-cp "$REPO_DIR/webapp/tesla.carplay/"* "$WORK/webapp/tesla.carplay/"
+cp -r "$REPO_DIR"/webapp/tesla.carplay* "$WORK/webapp/"
 (cd "$WORK" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort | xargs sha256sum > SHA256SUMS)
 
 DEST="/home/thirdparty/carplay"
@@ -74,7 +74,7 @@ timeout 60 ssh $SSH_OPTS "$HOST" "DEST=$DEST STAGE=$STAGE sh -s" <<'REMOTE'
 set -eu
 cd "$STAGE"
 sha256sum -c SHA256SUMS >/dev/null
-mkdir -p "$DEST/bin" "$DEST/mfi" "$DEST/scripts" "$DEST/webapp/tesla.carplay" "$DEST/state/pairings"
+mkdir -p "$DEST/bin" "$DEST/mfi" "$DEST/scripts" "$DEST/webapp/tesla.carplay" "$DEST/webapp/tesla.carplayfull" "$DEST/state/pairings"
 chmod 700 "$DEST/mfi" "$DEST/state" "$DEST/state/pairings"
 # One previous version for going back: bin/ and scripts/ belong together.
 if [ -f "$DEST/bin/carplayd" ] && ! cmp -s bin/carplayd "$DEST/bin/carplayd"; then
@@ -84,7 +84,7 @@ if [ -f "$DEST/bin/carplayd" ] && ! cmp -s bin/carplayd "$DEST/bin/carplayd"; th
     rm -rf "$DEST/previous"
     mv "$DEST/previous.new" "$DEST/previous"
 fi
-chmod 644 bin/* scripts/* webapp/tesla.carplay/* mfi/certificate.p7b
+chmod 644 bin/* scripts/* webapp/*/* mfi/certificate.p7b
 chmod 600 mfi/identity.pk8
 for f in $(sed 's/^[0-9a-f]* *//' SHA256SUMS); do mv -f "$f" "$DEST/$f"; done
 cd "$DEST"

@@ -137,10 +137,15 @@ bool read_line(int fd, std::string& out, int timeout_ms, bool watch_sig) {
     return false;
 }
 
-int run_notify(const std::string& sock_path, const std::string& cmd) {
+// "tesla.carplay" for the window "WebApp.tesla.carplay"
+std::string app_of(const std::string& win_name) {
+    return win_name.rfind("WebApp.", 0) == 0 ? win_name.substr(7) : win_name;
+}
+
+int run_notify(const std::string& sock_path, const std::string& cmd, const std::string& app) {
     std::string msg;
-    if (cmd == "wake" || cmd == "WAKE") msg = "WAKE\n";
-    else if (cmd == "pause" || cmd == "PAUSE") msg = "PAUSE\n";
+    if (cmd == "wake" || cmd == "WAKE") msg = "WAKE " + app + "\n";
+    else if (cmd == "pause" || cmd == "PAUSE") msg = "PAUSE " + app + "\n";
     else return 2;
 
     int fd = connect_unix(sock_path, 100);
@@ -292,7 +297,7 @@ int main(int argc, char** argv) {
     ::signal(SIGPIPE, SIG_IGN);
 
     if (!notify_cmd.empty()) {
-        return run_notify(sock_path, notify_cmd);
+        return run_notify(sock_path, notify_cmd, app_of(win_name));
     }
 
     if (width < 64 || width > 4096) width = 1180;
@@ -326,9 +331,9 @@ int main(int argc, char** argv) {
         }
 
         if (fd >= 0) {
-            char open_cmd[128];
-            int n = std::snprintf(open_cmd, sizeof(open_cmd), "OPEN %d %d %lu\n",
-                                  width, height, static_cast<unsigned long>(::getpid()));
+            char open_cmd[256];
+            int n = std::snprintf(open_cmd, sizeof(open_cmd), "OPEN %d %d %lu %s\n",
+                                  width, height, static_cast<unsigned long>(::getpid()), app_of(win_name).c_str());
             std::string reply;
             if (n > 0 && write_all(fd, open_cmd, static_cast<size_t>(n), 500) &&
                 read_line(fd, reply, 2000, true) && reply == "OK") {
@@ -385,8 +390,8 @@ int main(int argc, char** argv) {
                 // Graceful shutdown: ask carplayd to synchronously destroy WebApp.tesla.carplay
                 // before carplay-shell exits so QtCar sees onAppWindowClosed cleanly.
                 if (fd >= 0) {
-                    const char* close_cmd = "CLOSE\n";
-                    if (write_all(fd, close_cmd, 6, 300)) {
+                    const std::string close_cmd = "CLOSE " + app_of(win_name) + "\n";
+                    if (write_all(fd, close_cmd.c_str(), close_cmd.size(), 300)) {
                         std::string bye;
                         read_line(fd, bye, 500, false);
                     }

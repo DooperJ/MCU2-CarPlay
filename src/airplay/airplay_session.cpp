@@ -359,9 +359,9 @@ PlistValue AirPlayServer::build_info_plist() const {
     for (const auto& va : cfg_.view_areas) {
         PlistValue safe = PlistValue::make_dict();
         safe.set("widthPixels", PlistValue::make_int(va.width));
-        safe.set("heightPixels", PlistValue::make_int(va.height));
+        safe.set("heightPixels", PlistValue::make_int(va.height - va.safe_top));
         safe.set("originXPixels", PlistValue::make_int(va.origin_x));
-        safe.set("originYPixels", PlistValue::make_int(va.origin_y));
+        safe.set("originYPixels", PlistValue::make_int(va.origin_y + va.safe_top));
         safe.set("drawUIOutsideSafeArea", PlistValue::make_bool(true));
 
         PlistValue a = PlistValue::make_dict();

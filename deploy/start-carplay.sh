@@ -50,7 +50,8 @@ if [ -f "$PERSIST/scripts/bsa-dg-overlay.sh" ]; then
 fi
 
 # 2. Ensure native CarPlay icon is mounted
-if [ "$REFRESH_ICON" -eq 1 ] || [ ! -d "/usr/tesla/UI/assets/web-apps/tesla.carplay" ]; then
+if [ "$REFRESH_ICON" -eq 1 ] || [ ! -d "/usr/tesla/UI/assets/web-apps/tesla.carplay" ] || \
+   [ ! -d "/usr/tesla/UI/assets/web-apps/tesla.carplayfull" ]; then
     sh "$PERSIST/scripts/mount-webapp.sh" mount
 fi
 

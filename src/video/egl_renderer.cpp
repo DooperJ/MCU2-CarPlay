@@ -1,5 +1,7 @@
 #include "video/egl_renderer.h"
+#include "app/window_mode.h"
 #include "common/display_layout.h"
+#include "common/exec.h"
 #include "common/log.h"
 #include "ui/ui_compositor.h"
 #include "video/gl_program.h"
@@ -37,8 +39,10 @@ namespace carplay {
 namespace {
 constexpr const char* kTag = "egl";
 constexpr const char* kOverlayWinName = "TeslaTest";
-constexpr const char* kCompositeWinName = "WebApp.tesla.carplay";
-constexpr int kBottomBarY = 1100;
+constexpr const char* kCardApp = "tesla.carplay";     // folder names in webapp/
+constexpr const char* kFullApp = "tesla.carplayfull";
+constexpr const char* kCardTitle = "CarPlay";         // "title" in webapp.json, QtCar's name for them
+constexpr const char* kFullTitle = "CarPlay Full";
 constexpr uint64_t kCollapseCooldownMs = 700; // keep live video rendering throughout ~350-400ms slide-out
 constexpr uint64_t kUiFrameStepMs = 16;       // ~60 Hz pacing for UI animations / forced redraws
 constexpr uint64_t kBgRenderIntervalMs = 250; // ~4 FPS low-power keep-fresh while collapsed (optional)
@@ -50,6 +54,19 @@ struct GeomState {
     bool fully_occluded = false;
     long seq = -1;
 };
+
+// Card and full screen are two apps for QtCar. Takes a moment: not for the render thread.
+void start_app(bool full) {
+    const std::string from = full ? kCardTitle : kFullTitle, to = full ? kFullTitle : kCardTitle;
+    std::thread([from, to] {
+        const std::string out = run_output(
+            "timeout 3 dbus-send --system --print-reply --reply-timeout=2500 --dest=com.tesla.CenterDisplayDbus "
+            "/CenterDisplayDbus com.tesla.CenterDisplayDbus.startApp string:'" + from + "' string:'" + to +
+            "' string:'' 2>&1");
+        if (out.find("method return") == std::string::npos) LOGW(kTag, "startApp(%s) failed: %s", to.c_str(), out.c_str());
+        else LOGI(kTag, "startApp(%s -> %s) sent", from.c_str(), to.c_str());
+    }).detach();
+}
 
 bool rects_overlap(const ScreenRect& a, const ScreenRect& b) {
     if (a.w <= 0 || a.h <= 0 || b.w <= 0 || b.h <= 0) return false;
@@ -239,11 +256,17 @@ struct VideoGlPipeline {
         prog = 0;
     }
 
-    void draw(EGLDisplay edpy, int win_w, int win_h, int cur_view_area,
+    // Uses the top `h` lines of a window that is `win_h` high.
+    void draw(EGLDisplay edpy, int win_w, int win_h, int h, int cur_view_area,
               const std::shared_ptr<DecodedVideoFrame>& frame, uint64_t fgen) {
         static const GLfloat quad[8] = {-1.f, -1.f, 1.f, -1.f, -1.f, 1.f, 1.f, 1.f};
 
-        glViewport(0, 0, win_w, win_h);
+        if (h < win_h) {
+            glViewport(0, 0, win_w, win_h);
+            glClearColor(0.f, 0.f, 0.f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
+        glViewport(0, win_h - h, win_w, h);
         if (frame && frame->width > 0 && frame->height > 0) {
             if (fgen != uploaded_gen) {
                 uploaded_gen = fgen;
@@ -365,6 +388,16 @@ EglRenderer::~EglRenderer() {
 void EglRenderer::set_callbacks(ViewAreaCb on_view_area, VisibleCb on_visible) {
     on_view_area_ = std::move(on_view_area);
     on_visible_ = std::move(on_visible);
+}
+
+void EglRenderer::set_mode_callbacks(ModeCb on_mode, std::function<void()> on_failed) {
+    on_mode_ = std::move(on_mode);
+    on_mode_failed_ = std::move(on_failed);
+}
+
+void EglRenderer::set_fullscreen(bool full) {
+    fullscreen_.store(full);
+    wake_render_thread();
 }
 
 void EglRenderer::wake_render_thread() {
@@ -520,7 +553,30 @@ void EglRenderer::render_loop_composite() {
 
     LOGI(kTag, "EGL %d.%d ready (%s) [Direct Composite: %s, sock=%s]",
          emaj, emin, reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
-         kCompositeWinName, shell_sock_path_.c_str());
+         kCardApp, shell_sock_path_.c_str());
+
+    std::string app = kCardApp;     // whose window is, or was last, open
+    const std::string card_geom = geom_path_;
+    const auto geom_of = [&](const std::string& id) {
+        std::string g = card_geom;
+        const size_t at = g.rfind(std::string(kCardApp) + "-cid");
+        if (at != std::string::npos) g.replace(at, std::strlen(kCardApp), id);
+        return g;
+    };
+    const std::string full_geom = geom_of(kFullApp);
+    std::string geom = card_geom;
+    WindowMode mode({[](bool full) { start_app(full); },
+                     [&](bool full) {
+                         LOGI(kTag, "left full screen with the menu icon");
+                         fullscreen_.store(full);
+                         if (on_mode_) on_mode_(full);
+                     },
+                     [&] {
+                         LOGW(kTag, "the other window did not open");
+                         if (on_mode_failed_) on_mode_failed_();
+                     }});
+    bool mode_wanted = false;
+    uint64_t next_app_check_ms = 0;
 
     Window win = None;
     EGLSurface surf = EGL_NO_SURFACE;
@@ -560,8 +616,9 @@ void EglRenderer::render_loop_composite() {
         }
         (void)force_upload_check;
         const bool has_video = (frame && frame->width > 0 && frame->height > 0);
-        video_gl.draw(edpy, win_w, win_h, cur_view_area, frame, fgen);
-        ui_was_drawn = ui.draw(win_w, win_h, has_video, now_ms());
+        const int h = content_height(win_w, win_h);
+        video_gl.draw(edpy, win_w, win_h, h, cur_view_area, frame, fgen);
+        ui_was_drawn = ui.draw(win_w, h, has_video, now_ms());
         had_video = has_video;
         eglSwapBuffers(edpy, surf);
         last_swap_ms = now_ms();
@@ -578,16 +635,28 @@ void EglRenderer::render_loop_composite() {
             XDestroyWindow(d, win);
             XSync(d, False);
             LOGI(kTag, "Composite window CLOSED '%s' (win=0x%lx)",
-                 kCompositeWinName, static_cast<unsigned long>(win));
+                 app.c_str(), static_cast<unsigned long>(win));
             win = None;
+            mode.closed();
+            if (mode.switching()) {
+                // The phone can lay out the new picture while QtCar opens the window for it.
+                const int next = mode.target() ? kViewAreaMaximized : kViewAreaCard;
+                if (next != cur_view_area) {
+                    cur_view_area = next;
+                    if (on_view_area_) on_view_area_(next);
+                }
+            }
         }
         render_active = false;
         cooldown_until_ms = 0;
         force_redraw_until_ms = 0;
     };
 
-    auto open_window = [&](int w, int h, unsigned long shell_pid) -> bool {
+    auto open_window = [&](int w, int h, unsigned long shell_pid, const std::string& id) -> bool {
         close_window();
+        app = id;
+        geom = geom_of(id);
+        const std::string name = "WebApp." + id;
         win_w = std::clamp(w, 64, 4096);
         win_h = std::clamp(h, 64, 4096);
 
@@ -604,16 +673,16 @@ void EglRenderer::render_loop_composite() {
                             CWColormap | CWBackPixel | CWBorderPixel | CWOverrideRedirect | CWEventMask,
                             &swa);
         if (win == None) {
-            LOGE(kTag, "XCreateWindow('%s') failed", kCompositeWinName);
+            LOGE(kTag, "XCreateWindow('%s') failed", name.c_str());
             return false;
         }
 
-        XStoreName(d, win, kCompositeWinName);
+        XStoreName(d, win, name.c_str());
         Atom net_wm_name = XInternAtom(d, "_NET_WM_NAME", False);
         Atom utf8_str = XInternAtom(d, "UTF8_STRING", False);
         XChangeProperty(d, win, net_wm_name, utf8_str, 8, PropModeReplace,
-                        reinterpret_cast<const unsigned char*>(kCompositeWinName),
-                        static_cast<int>(std::strlen(kCompositeWinName)));
+                        reinterpret_cast<const unsigned char*>(name.c_str()),
+                        static_cast<int>(name.size()));
 
         Atom net_wm_pid = XInternAtom(d, "_NET_WM_PID", False);
         unsigned long pid_prop = shell_pid ? shell_pid : static_cast<unsigned long>(::getpid());
@@ -633,7 +702,7 @@ void EglRenderer::render_loop_composite() {
 
         surf = eglCreateWindowSurface(edpy, cfg, static_cast<EGLNativeWindowType>(win), nullptr);
         if (surf == EGL_NO_SURFACE || !eglMakeCurrent(edpy, surf, surf, ctx)) {
-            LOGE(kTag, "eglCreateWindowSurface/MakeCurrent failed for '%s'", kCompositeWinName);
+            LOGE(kTag, "eglCreateWindowSurface/MakeCurrent failed for '%s'", name.c_str());
             close_window();
             return false;
         }
@@ -655,22 +724,34 @@ void EglRenderer::render_loop_composite() {
         draw_one_frame(true);
 
         LOGI(kTag, "Composite window OPEN '%s' %dx%d (win=0x%lx, shell_pid=%lu, viewArea=%d)",
-             kCompositeWinName, win_w, win_h, static_cast<unsigned long>(win), pid_prop, cur_view_area);
+             name.c_str(), win_w, win_h, static_cast<unsigned long>(win), pid_prop, cur_view_area);
+        mode.opened(app == kFullApp, now_ms());
         return true;
     };
 
-    auto handle_command = [&](int fd, const std::string& line, bool& keep_as_owner) {
+    auto handle_command = [&](int fd, std::string line, bool& keep_as_owner) {
         keep_as_owner = false;
+        // "PAUSE tesla.carplay": during a switch the old app's messages can come after the new window.
+        const size_t space = line.find(' ');
+        if (space != std::string::npos && line.rfind("OPEN ", 0) != 0) {
+            const bool stale = line.compare(space + 1, std::string::npos, app) != 0;
+            line.resize(space);
+            if (stale) {
+                if (line == "CLOSE") write_reply(fd, "BYE\n");
+                return;
+            }
+        }
         if (line.rfind("OPEN ", 0) == 0) {
             int w = 1180, h = 1040;
             unsigned long spid = 0;
-            std::sscanf(line.c_str() + 5, "%d %d %lu", &w, &h, &spid);
+            char id[64] = "";
+            std::sscanf(line.c_str() + 5, "%d %d %lu %63s", &w, &h, &spid, id);
             if (owner_fd >= 0 && owner_fd != fd) {
                 ::close(owner_fd);
                 owner_fd = -1;
                 owner_buf.clear();
             }
-            if (open_window(w, h, spid)) {
+            if (open_window(w, h, spid, std::strcmp(id, kFullApp) == 0 ? kFullApp : kCardApp)) {
                 owner_fd = fd;
                 owner_buf.clear();
                 keep_as_owner = true;
@@ -807,7 +888,7 @@ void EglRenderer::render_loop_composite() {
             last_i2v_poll_ms = now;
             GeomState gs;
             bool want_show = false;
-            if (parse_i2v_geom(geom_path_, gs) && gs.valid && gs.area.w >= 100 && gs.area.h >= 100) {
+            if (parse_i2v_geom(geom, gs) && gs.valid && gs.area.w >= 100 && gs.area.h >= 100) {
                 Region vis = build_visible_region(gs.area, gs.occlusions);
                 if (!XEmptyRegion(vis)) {
                     want_show = true;
@@ -815,6 +896,15 @@ void EglRenderer::render_loop_composite() {
                     gs.fully_occluded = true;
                 }
                 XDestroyRegion(vis);
+            }
+
+            if (fullscreen_.load() != mode_wanted) mode.want(mode_wanted = fullscreen_.load(), now);
+            if (want_show) mode.visible(app == kFullApp, now);
+            mode.tick(now);
+            if (now >= next_app_check_ms) {
+                next_app_check_ms = now + 2000;
+                // QtCar makes this file for every app it knows; it reads the app folders at its start.
+                ui_.set_fullscreen_available(::access(full_geom.c_str(), F_OK) == 0);
             }
 
             if (want_show) {
@@ -1153,7 +1243,7 @@ void EglRenderer::render_loop_overlay() {
         }
 
         const bool has_video = (frame && frame->width > 0 && frame->height > 0);
-        video_gl.draw(edpy, cur.w, cur.h, cur_view_area, frame, fgen);
+        video_gl.draw(edpy, cur.w, cur.h, cur.h, cur_view_area, frame, fgen);
         ui.draw(cur.w, cur.h, has_video, now_ms());
         eglSwapBuffers(edpy, surf);
     }

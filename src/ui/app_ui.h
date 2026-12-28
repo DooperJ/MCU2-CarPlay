@@ -27,6 +27,8 @@ struct UiActions {
     std::function<void()> connect_wireless;
     // Switch the car's Wi-Fi on. wifi_stays_off() if that does not work.
     std::function<void()> switch_wifi_on;
+    // Full screen allowed at all; and show it (or the card) now and from now on.
+    std::function<void(bool allowed, bool full)> set_fullscreen;
 };
 
 // Waiting page and settings drawer: state, layout, touch handling and drawing (into memory;
@@ -45,7 +47,7 @@ public:
         FactoryPaired,      // the phone has to be removed from the car's own Bluetooth first
     };
     enum class Hit {
-        None, OpenSettings, Done, Connection, Size, Fps, Codec, PairWireless, ConnectWireless, SwitchWifiOn, TogglePhone,
+        None, OpenSettings, Done, FullscreenOn, Layout, Connection, Size, Fps, Codec, PairWireless, ConnectWireless, SwitchWifiOn, TogglePhone,
         ForgetWired, ForgetWireless, ForgetAll, // index = phone
         ToggleAdvanced, BgRender, MediaPanel, ToggleStatus, Apply, CloseNote
     };
@@ -82,6 +84,9 @@ public:
     AppUi(std::string font_path, UiActions actions);
 
     void set_saved_settings(const Settings& s);
+    void set_fullscreen(bool full); // changed elsewhere; keeps the rest of an open draft
+    bool can_go_fullscreen() const; // switched on, and QtCar knows the app
+    void set_fullscreen_available(bool on); // QtCar knows the full screen app
     void set_phase(LinkPhase p); // the cable
     void set_blocked_phone(std::string name); // whom LinkPhase::Blocked is about
     void set_car_name(std::string name);      // what phones list the car as, for the same page
@@ -149,6 +154,7 @@ private:
         bool advanced_open = false;
         bool status_open = false;
         bool can_apply = false;
+        bool full_available = false;
         std::string hint;
         std::vector<std::pair<std::string, std::string>> status;
         bool operator==(const PanelView& o) const {
@@ -158,7 +164,7 @@ private:
                    expanded == o.expanded && confirm == o.confirm &&
                    pressed == o.pressed && pressed_index == o.pressed_index &&
                    scroll == o.scroll && advanced_open == o.advanced_open &&
-                   status_open == o.status_open && can_apply == o.can_apply &&
+                   status_open == o.status_open && can_apply == o.can_apply && full_available == o.full_available &&
                    hint == o.hint && status == o.status;
         }
     };
@@ -202,6 +208,7 @@ private:
     // Model
     Settings saved_;
     Settings draft_;
+    bool full_available_ = false;
     LinkPhase phase_ = LinkPhase::WaitingUsb;
     WirelessStatus wireless_;
     uint64_t phase_since_ = 0;

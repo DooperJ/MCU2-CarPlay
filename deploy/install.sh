@@ -46,7 +46,7 @@ if [ "$NEW_CREDS" = 1 ]; then cp "$CERT" "$KEY" "$STAGE/mfi/"; fi
 cd "$STAGE"
 sha256sum -c SHA256SUMS >/dev/null || die "copying to $DEST failed; is the disk full?"
 
-mkdir -p "$DEST/bin" "$DEST/mfi" "$DEST/scripts" "$DEST/webapp/tesla.carplay" "$DEST/state/pairings"
+mkdir -p "$DEST/bin" "$DEST/mfi" "$DEST/scripts" "$DEST/webapp/tesla.carplay" "$DEST/webapp/tesla.carplayfull" "$DEST/state/pairings"
 chmod 700 "$DEST/mfi" "$DEST/state" "$DEST/state/pairings"
 # One previous version for going back: bin/ and scripts/ belong together.
 if [ -f "$DEST/bin/carplayd" ] && ! cmp -s bin/carplayd "$DEST/bin/carplayd"; then
@@ -56,8 +56,8 @@ if [ -f "$DEST/bin/carplayd" ] && ! cmp -s bin/carplayd "$DEST/bin/carplayd"; th
     rm -rf "$DEST/previous"
     mv "$DEST/previous.new" "$DEST/previous"
 fi
-chmod 644 bin/* scripts/* webapp/tesla.carplay/*
-for f in bin/* scripts/* webapp/tesla.carplay/*; do mv -f "$f" "$DEST/$f"; done
+chmod 644 bin/* scripts/* webapp/*/*
+for f in bin/* scripts/* webapp/*/*; do mv -f "$f" "$DEST/$f"; done
 if [ "$NEW_CREDS" = 1 ]; then
     chmod 644 mfi/certificate.p7b
     chmod 600 mfi/identity.pk8

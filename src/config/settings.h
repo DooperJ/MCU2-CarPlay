@@ -18,6 +18,8 @@ struct Settings {
     int fps = 60;          // 60 or 30
     bool hevc = false;     // H.264 default: rock-solid Intel APL VA-API DPB + lower memory
     bool bg_render = false;  // keep refreshing offscreen composite window at ~4 FPS while collapsed
+    bool fullscreen_on = false; // full screen can be used at all: button and three finger swipe
+    bool fullscreen = false;    // it is what CarPlay opens in, see app/window_mode.h
     bool media_panel = true; // claim left media card & steering controls (false = coexist freely with car media)
 
     bool needs_reconnect(const Settings& o) const {
@@ -26,7 +28,8 @@ struct Settings {
 
     bool operator==(const Settings& o) const {
         return connection == o.connection && size_level == o.size_level && fps == o.fps && hevc == o.hevc &&
-               bg_render == o.bg_render && media_panel == o.media_panel;
+               bg_render == o.bg_render && fullscreen_on == o.fullscreen_on &&
+               fullscreen == o.fullscreen && media_panel == o.media_panel;
     }
     bool operator!=(const Settings& o) const { return !(*this == o); }
 };

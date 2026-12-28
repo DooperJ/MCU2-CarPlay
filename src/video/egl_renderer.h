@@ -35,6 +35,7 @@ class EglRenderer {
 public:
     using ViewAreaCb = std::function<void(int area_index)>;
     using VisibleCb = std::function<void(bool visible)>;
+    using ModeCb = std::function<void(bool full)>;
 
     // When shell_sock_path is non-empty, runs in Direct Composite mode (renders directly
     // into WebApp.tesla.carplay on demand from carplay-shell so QtCar composites live video
@@ -45,8 +46,13 @@ public:
     ~EglRenderer();
 
     void set_callbacks(ViewAreaCb on_view_area, VisibleCb on_visible);
+    // `on_mode`: the user went back to the card with the menu icon. `on_failed`: no full screen now.
+    void set_mode_callbacks(ModeCb on_mode, std::function<void()> on_failed);
     bool start();
     void stop();
+
+    // Thread-safe: card or full screen; takes effect at once if a window is open
+    void set_fullscreen(bool full);
 
     // Thread-safe: toggle ~4 FPS background Pixmap refresh while collapsed
     void set_bg_render(bool enable);
@@ -68,9 +74,12 @@ private:
     std::string shell_sock_path_;
     ViewAreaCb on_view_area_;
     VisibleCb on_visible_;
+    ModeCb on_mode_;
+    std::function<void()> on_mode_failed_;
 
     std::atomic<bool> stop_{false};
     std::atomic<bool> bg_render_{false};
+    std::atomic<bool> fullscreen_{false};
     std::thread worker_;
     int wake_pipe_[2] = {-1, -1};
 

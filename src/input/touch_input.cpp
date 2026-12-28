@@ -1,6 +1,7 @@
 #include "input/touch_input.h"
 #include "common/display_layout.h"
 #include "common/log.h"
+#include "input/three_finger_swipe.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -38,8 +39,9 @@ int map_axis(int raw, int amin, int amax, int screen_max) {
 }
 } // namespace
 
-TouchInput::TouchInput(std::string evdev_path, const EglRenderer& renderer, TouchCb on_touch)
-    : evdev_path_(std::move(evdev_path)), renderer_(renderer), on_touch_(std::move(on_touch)) {}
+TouchInput::TouchInput(std::string evdev_path, const EglRenderer& renderer, TouchCb on_touch, SwipeCb on_swipe)
+    : evdev_path_(std::move(evdev_path)), renderer_(renderer), on_touch_(std::move(on_touch)),
+      on_swipe_(std::move(on_swipe)) {}
 
 TouchInput::~TouchInput() {
     stop();
@@ -74,6 +76,8 @@ void TouchInput::run_loop() {
     Slot slots[kMaxSlots];
     int cur_slot = 0;
     bool was_visible = false;
+    ThreeFingerSwipe swipe;
+    std::vector<HidTouchContact> last_sent;
 
     while (!stop_.load()) {
         WindowLiveState ws = renderer_.live_state();
@@ -162,6 +166,30 @@ void TouchInput::run_loop() {
                         slots[s].is_up = false;
                     }
 
+                    if (swipes_.load() || swipe.active()) {
+                        ThreeFingerSwipe::Fingers f{};
+                        static_assert(kMaxSlots == ThreeFingerSwipe::kSlots, "");
+                        for (int s = 0; s < kMaxSlots; ++s) {
+                            f[s] = {slots[s].active && slots[s].captured, slots[s].sx, slots[s].sy};
+                        }
+                        const bool was_active = swipe.active();
+                        const ThreeFingerSwipe::Result res = swipe.update(f);
+                        if (swipe.active() && !was_active && on_touch_) {
+                            // The phone already has the first two. Lifted where they are, they could count
+                            // as a tap, so they leave their button first.
+                            const int h = view_area_size(ws.active_view_area).h;
+                            for (HidTouchContact& c : last_sent) c.y = static_cast<uint16_t>(c.y < h / 2 ? h - 1 : 0);
+                            if (!last_sent.empty()) on_touch_(last_sent);
+                            for (HidTouchContact& c : last_sent) c.down = false;
+                            if (!last_sent.empty()) on_touch_(last_sent);
+                            last_sent.clear();
+                        }
+                        if (res != ThreeFingerSwipe::Result::None && on_swipe_) {
+                            on_swipe_(res == ThreeFingerSwipe::Result::Left);
+                        }
+                        if (swipe.active() || was_active) emit = false;
+                    }
+
                     if (emit && on_touch_ && ws.rect.w > 0 && ws.rect.h > 0) {
                         const PixelSize va = view_area_size(ws.active_view_area);
                         std::vector<HidTouchContact> contacts;
@@ -180,6 +208,8 @@ void TouchInput::run_loop() {
                             contacts.push_back(c);
                         }
                         on_touch_(contacts);
+                        last_sent.clear();
+                        for (const HidTouchContact& c : contacts) if (c.down) last_sent.push_back(c);
                     }
                 }
             }

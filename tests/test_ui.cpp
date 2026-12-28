@@ -8,6 +8,8 @@
 #include "config/phone_book.h"
 #include "config/settings.h"
 #include "input/touch_router.h"
+#include "app/window_mode.h"
+#include "input/three_finger_swipe.h"
 #include "ui/app_ui.h"
 
 #include <algorithm>
@@ -60,6 +62,11 @@ void test_settings_store() {
     CHECK(save_settings(path, s));
     CHECK(load_settings(path) == s);
     CHECK(!s.needs_reconnect(s));
+    s.fullscreen_on = s.fullscreen = true;
+    CHECK(save_settings(path, s) && load_settings(path) == s && !s.needs_reconnect(Settings(s)));
+    s.fullscreen_on = false; // switched off: opens as a card
+    CHECK(save_settings(path, s) && !load_settings(path).fullscreen);
+    s.fullscreen = false;
     Settings adv_only = s;
     adv_only.bg_render = false;
     adv_only.media_panel = true;
@@ -156,8 +163,10 @@ void test_phone_book_joins_links() {
 void test_display_layout_and_info() {
     CHECK(view_area_for_window(1180, 1040) == kViewAreaCard);
     CHECK(view_area_for_window(1920, 1040) == kViewAreaMaximized);
+    CHECK(content_height(1920, 1200) == 1100 && content_height(1180, 1040) == 1040);
+    CHECK(top_inset(1920, 1100) == 60 && top_inset(1920, 1040) == 0 && top_inset(1180, 1040) == 0);
     CHECK(view_area_for_window(1180, 980) == kViewAreaCardTopbar);
-    const int widths[] = {280, 330, 420, 570, 750}, heights[] = {152, 179, 228, 309, 406};
+    const int widths[] = {280, 330, 420, 570, 750}, heights[] = {161, 190, 242, 328, 431};
     for (int l = 1; l <= kDisplaySizeLevels; ++l) {
         CHECK(display_size_mm(l).w == widths[l - 1] && display_size_mm(l).h == heights[l - 1]);
     }
@@ -171,10 +180,14 @@ void test_display_layout_and_info() {
     AirPlayServer plain(stack, mfi, store, cfg, {});
     PlistValue info = plain.build_info_plist();
     const PlistValue* disp = &info.get("displays")->array_val[0];
-    CHECK(disp->get("widthPixels")->as_int() == 1920 && disp->get("heightPixels")->as_int() == 1040);
-    CHECK(disp->get("widthPhysical")->as_int() == 420 && disp->get("heightPhysical")->as_int() == 228);
+    CHECK(disp->get("widthPixels")->as_int() == 1920 && disp->get("heightPixels")->as_int() == 1104);
+    CHECK(disp->get("widthPhysical")->as_int() == 420 && disp->get("heightPhysical")->as_int() == 242);
     CHECK(disp->get("maxFPS")->as_int() == 60);
     CHECK(disp->get("viewAreas")->array_val.size() == 3);
+    const PlistValue& full = disp->get("viewAreas")->array_val[1];
+    CHECK(full.get("heightPixels")->as_int() == 1100 && full.get("originYPixels")->as_int() == 0);
+    CHECK(full.get("safeArea")->get("originYPixels")->as_int() == 60 && full.get("safeArea")->get("heightPixels")->as_int() == 1040);
+    CHECK(disp->get("viewAreas")->array_val[0].get("heightPixels")->as_int() == 1040);
     CHECK(disp->get("viewAreas")->array_val[2].get("heightPixels")->as_int() == 980);
     CHECK(!info.get("hevcInfo") && !info.get("oemIcons"));
 
@@ -342,6 +355,7 @@ struct Harness {
     std::vector<Settings> applied;
     std::vector<std::string> forgotten; // "wired id|wireless id"
     std::vector<bool> pairing;
+    std::vector<int> layouts; // 0 = switched off, 1 = card, 2 = full screen
     int connects = 0;
     std::function<void()> wifi_on;
     std::function<void()> during_apply;
@@ -357,7 +371,8 @@ struct Harness {
                   [this](const std::string& wired, const std::string& air) { forgotten.push_back(wired + "|" + air); },
                   [this](bool on) { pairing.push_back(on); },
                   [this] { ++connects; },
-                  [this] { if (wifi_on) wifi_on(); }}) {}
+                  [this] { if (wifi_on) wifi_on(); },
+                  [this](bool on, bool full) { layouts.push_back(on ? full + 1 : 0); }}) {}
 
     AppUi::Frame settle() { // long enough for the slide and the resize delay
         for (int i = 0; i < 20; ++i) { t += 30; ui.prepare(w, h, video, t); }
@@ -394,8 +409,108 @@ struct Harness {
 const std::vector<PairedPhone> kPhones = {
     {"小明的 iPhone", "A", ""}, {"Dad’s iPhone 15 Pro Max with a very long name", "B", "bt:B"}};
 
+// Full screen: takes effect with the tap, and leaves the unsaved rest of the drawer alone.
+void test_window_mode_choice() {
+    Harness x(1920, 1100);
+    x.ui.set_phones(kPhones, "");
+    AppUi::Frame f = x.settle();
+    CHECK(x.find(Hit::OpenSettings, 0).y >= kStatusBarHeight);
+    x.tap(Hit::OpenSettings);
+    f = x.settle();
+    CHECK(f.panel_rect.y >= kStatusBarHeight && f.panel_rect.bottom() <= 1100);
+    CHECK(x.find(Hit::Layout, 1).w == 0 && !x.ui.can_go_fullscreen());
+    x.tap(Hit::FullscreenOn, 1);
+    x.tap(Hit::Layout, 1);
+    CHECK(x.layouts == std::vector<int>{1} && !x.ui.can_go_fullscreen()); // QtCar does not know the app yet
+    x.ui.set_fullscreen_available(true);
+    x.settle();
+    x.tap(Hit::Connection, 1);
+    CHECK(x.ui.can_go_fullscreen());
+    x.tap(Hit::Layout, 1);
+    CHECK(x.layouts == (std::vector<int>{1, 2}) && x.applied.empty() && x.find(Hit::Layout, 1).w == 0);
+    save_shot("fullscreen-on", x.settle(), x.w, x.h);
+    x.tap(Hit::Apply);
+    CHECK(x.applied.size() == 1 && x.applied[0].fullscreen && x.applied[0].fullscreen_on && x.applied[0].connection == ConnectionMode::PreferWired);
+    x.ui.set_fullscreen(false);
+    x.settle();
+    if (x.find(Hit::OpenSettings, 0).w > 0) x.tap(Hit::OpenSettings); // applying may have closed the drawer
+    x.tap(Hit::Layout, 1);
+    x.tap(Hit::FullscreenOn, 0); // off while in full screen: back to the card
+    CHECK(x.layouts == (std::vector<int>{1, 2, 2, 0}) && !x.ui.can_go_fullscreen());
+    std::printf("[PASS] test_window_mode_choice\n");
+}
+
+void test_three_finger_swipe() {
+    using S = ThreeFingerSwipe;
+    const auto at3 = [](int dx, int dy, int fingers = 3) {
+        S::Fingers f{};
+        for (int i = 0; i < fingers; ++i) f[i + 1] = {true, 900 + i * 100 + dx, 500 + dy};
+        return f;
+    };
+    S s;
+    CHECK(s.update(at3(0, 0, 2)) == S::Result::None && !s.active());
+    CHECK(s.update(at3(0, 0)) == S::Result::None && s.active());
+    CHECK(s.update(at3(-100, 5)) == S::Result::None);
+    CHECK(s.update(at3(-200, 20)) == S::Result::Left);
+    CHECK(s.update(at3(-500, 20)) == S::Result::None); // once
+    CHECK(s.update(at3(-500, 20, 1)) == S::Result::None && s.active()); // still ours
+    CHECK(s.update({}) == S::Result::None && !s.active());
+    s.update(at3(0, 0));
+    CHECK(s.update(at3(190, 0)) == S::Result::Right);
+    s.update({});
+    s.update(at3(0, 0));
+    CHECK(s.update(at3(-190, 150)) == S::Result::None); // slanted
+    s.update({});
+    s.update(at3(0, 0));
+    s.update(at3(0, 0, 4));
+    CHECK(s.update(at3(-300, 0)) == S::Result::None && s.active()); // four fingers are something else
+    std::printf("[PASS] test_three_finger_swipe\n");
+}
+
+void test_window_mode() {
+    std::vector<bool> asked, changed;
+    int failed = 0;
+    WindowMode m({[&](bool f) { asked.push_back(f); }, [&](bool f) { changed.push_back(f); }, [&] { ++failed; }});
+    m.want(true, 1000); // from the settings file: nothing is open yet
+    CHECK(asked.empty());
+    m.opened(false, 2000); // the menu icon opens the card, which leads on to full screen
+    CHECK(asked == std::vector<bool>{true} && m.switching() && m.target());
+    m.closed();
+    m.opened(true, 3400);
+    CHECK(!m.switching() && asked.size() == 1);
+    m.visible(true, 9000);
+    m.closed();
+    m.opened(false, 9500); // the icon again while in full screen: back to the card
+    CHECK(changed == std::vector<bool>{false} && asked.size() == 1);
+    m.want(false, 9500);
+    CHECK(asked.size() == 1);
+    m.want(true, 20000); // the drawer
+    CHECK(asked.size() == 2 && asked[1]);
+    m.tick(24000);
+    CHECK(failed == 0);
+    m.tick(25000);
+    CHECK(failed == 1 && !m.switching());
+    m.closed();
+    m.opened(true, 30000);
+    m.visible(true, 31000);
+    m.want(false, 32000);
+    CHECK(asked.size() == 3 && !asked[2]);
+    m.closed();
+    m.opened(false, 33000); // our own switch is not the user's icon
+    CHECK(changed.size() == 1 && !m.switching());
+    // Full screen, then another app or reverse gear, later the icon: full screen again.
+    m.want(true, 40000);
+    m.closed();
+    m.opened(true, 41000);
+    m.visible(true, 42000);
+    m.closed();
+    m.opened(false, 60000);
+    CHECK(changed.size() == 1 && asked.size() == 5 && asked[4]);
+    std::printf("[PASS] test_window_mode\n");
+}
+
 void test_drawer() {
-    const int sizes[][2] = {{1180, 1040}, {1920, 1040}, {1180, 980}};
+    const int sizes[][2] = {{1180, 1040}, {1920, 1040}, {1920, 1100}, {1180, 980}};
     for (const auto& sz : sizes) {
         Harness x(sz[0], sz[1]);
         x.ui.set_phones(kPhones, "");
@@ -454,7 +569,7 @@ void test_drawer() {
         x.tap(100, 500);
         CHECK(!x.settle().panel);
     }
-    std::printf("[PASS] test_drawer (3 window sizes)\n");
+    std::printf("[PASS] test_drawer (4 window sizes)\n");
 }
 
 void test_drawer_over_video() {
@@ -473,7 +588,7 @@ void test_drawer_over_video() {
     CHECK(!f.page && f.panel);
     // The phone in use cannot be forgotten; others need a second tap.
     const float top = x.find(Hit::Size, 1).y;
-    x.drag(x.find(Hit::Size, 4).cx(), 700, 450); // the list starts below the fold
+    x.drag(x.find(Hit::Size, 4).cx(), 860, 450); // the list starts below the fold
     const auto forget_buttons = [&] {
         int n = 0;
         for (const auto& b : x.ui.hit_boxes_for_test()) n += b.id == Hit::ForgetWired || b.id == Hit::ForgetWireless || b.id == Hit::ForgetAll;
@@ -506,19 +621,20 @@ void test_drawer_over_video() {
     x.tap(Hit::TogglePhone, 1);
     x.drag(x.find(Hit::Fps, 60).cx(), 300, 1000);
     x.tap(Hit::Size, 2);
-    x.drag(x.find(Hit::Size, 4).cx(), 700, 450);
+    x.drag(x.find(Hit::Size, 4).cx(), 860, 450);
     x.drag(x.find(Hit::Size, 4).cx(), 450, 900);
     CHECK(x.find(Hit::Size, 1).y == top);
 
     // Scrolling: a drag moves the list and is not a tap.
     const float before = x.find(Hit::Size, 1).y;
-    x.drag(x.find(Hit::Size, 4).cx(), 700, 300);
+    x.drag(x.find(Hit::Size, 4).cx(), 860, 300);
     const float scrolled = x.find(Hit::Size, 1).y;
     CHECK(scrolled < before - 50);
     x.tap(Hit::ToggleStatus); // opens and scrolls the details into view
     CHECK(x.find(Hit::Size, 1).y < scrolled - 100);
     save_shot("drawer-status", x.settle(), x.w, x.h);
-    x.drag(x.find(Hit::Size, 4).cx(), 200, 900);
+    x.drag(x.find(Hit::Size, 4).cx(), 200, 860);
+    x.drag(x.find(Hit::Size, 4).cx(), 200, 860);
     CHECK(x.find(Hit::Size, 1).y == before);
 
     // Not during a call.
@@ -585,7 +701,7 @@ void test_drawer_over_video() {
     x.ui.open_panel();
     f = x.settle();
     CHECK(x.find(Hit::BgRender, 1).w == 0 && x.find(Hit::MediaPanel, 0).w == 0);
-    x.drag(x.find(Hit::Size, 4).cx(), 700, 300); // scroll down to bring Advanced card into view
+    x.drag(x.find(Hit::Size, 4).cx(), 860, 300); // scroll down to bring Advanced card into view
     x.tap(Hit::ToggleAdvanced);
     f = x.settle();
     CHECK(x.find(Hit::BgRender, 1).w >= 60 && x.find(Hit::BgRender, 1).h >= 48);
@@ -658,6 +774,9 @@ void test_short_lived_messages() {
             x.ui.on_touch({x.contact(r.cx(), r.cy(), false)});
             return frame();
         };
+        for (int y : {860, 700, 560}) x.ui.on_touch({x.contact(x.find(Hit::Size, 4).cx(), y, true)}); // below the fold
+        x.ui.on_touch({x.contact(x.find(Hit::Size, 4).cx(), 560, false)});
+        frame();
         tap(Hit::TogglePhone);
         frame();
         const RectF at = x.find(h, 0);
@@ -954,7 +1073,7 @@ void test_connection_mode() {
     x.video = true;
     x.settle();
     CHECK(x.find(Hit::PairWireless, 1).w == 0);
-    x.drag(x.find(Hit::Size, 4).cx(), 700, 450);
+    x.drag(x.find(Hit::Size, 4).cx(), 860, 450);
     x.tap(Hit::TogglePhone, 0);
     CHECK(x.find(Hit::ForgetWired, 0).w > 0 && x.find(Hit::ForgetWireless, 0).w == 0 && x.find(Hit::ForgetAll, 0).w == 0);
     save_shot("drawer-phone-wireless", x.settle(), x.w, x.h);
@@ -1003,6 +1122,9 @@ int main(int argc, char** argv) {
     test_font_prefers_simplified();
     test_touch_router();
     test_waiting_page();
+    test_three_finger_swipe();
+    test_window_mode();
+    test_window_mode_choice();
     test_drawer();
     test_drawer_over_video();
     test_short_lived_messages();
