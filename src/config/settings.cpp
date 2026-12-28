@@ -70,6 +70,8 @@ Settings load_settings(const std::string& path) {
             s.fullscreen = (val == "full");
         } else if (key == "fullscreen") {
             s.fullscreen_on = (val == "on");
+        } else if (key == "reverse_restore") {
+            s.reverse_restore = (val != "off");
         } else if (key == "media_panel") {
             if (val == "on" || val == "1" || val == "true") s.media_panel = true;
             else if (val == "off" || val == "0" || val == "false") s.media_panel = false;
@@ -88,6 +90,7 @@ bool save_settings(const std::string& path, const Settings& s) {
     out += std::string("bg_render=") + (s.bg_render ? "on" : "off") + "\n";
     out += std::string("fullscreen=") + (s.fullscreen_on ? "on" : "off") + "\n";
     out += std::string("window=") + (s.fullscreen ? "full" : "card") + "\n";
+    out += std::string("reverse_restore=") + (s.reverse_restore ? "on" : "off") + "\n";
     out += std::string("media_panel=") + (s.media_panel ? "on" : "off") + "\n";
     return write_file_atomic(path, out);
 }

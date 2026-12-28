@@ -17,6 +17,7 @@
 #include "oem_icon.h" // generated from assets/icon_settings.png
 #include "tesla/factory_bluetooth.h"
 #include "tesla/media_panel.h"
+#include "tesla/reverse_watch.h"
 #include "ui/app_ui.h"
 #include "usb/usb_host.h"
 #include "video/egl_renderer.h"
@@ -206,6 +207,10 @@ int main(int argc, char** argv) {
         media_panel->start();
     }
 
+    // Reverse gear closes CarPlay; this opens it again. Before the renderer, which reports to it.
+    ReverseWatch reverse([&] { if (renderer) renderer->reopen(); });
+    reverse.set_enabled(settings.reverse_restore);
+
     if (!headless) {
         UiActions actions;
         actions.apply = [&](const Settings& s) {
@@ -218,6 +223,7 @@ int main(int argc, char** argv) {
             }
             if (renderer) renderer->set_bg_render(s.bg_render);
             if (media_panel) media_panel->set_enabled(s.media_panel);
+            reverse.set_enabled(s.reverse_restore);
             arbiter.set_wireless_enabled(s.connection == ConnectionMode::PreferWired);
             LOGI(kTag, "settings saved: wireless=%d size=%d fps=%d hevc=%d bg_render=%d media_panel=%d (reconnect=%d)",
                  s.connection == ConnectionMode::PreferWired ? 1 : 0,
@@ -440,7 +446,9 @@ int main(int argc, char** argv) {
                 if (visible && session_link.load() != LinkKind::None) hub.send_force_keyframe();
                 if (visible) wireless->call_now();
                 if (!visible) ui->close_panel();
+                reverse.window_visible(visible);
             });
+        reverse.start();
         touch_router = std::make_unique<TouchRouter>(
             [&]() { return ui->wants_touch(); },
             [&](const std::vector<HidTouchContact>& contacts) { hub.send_touch(contacts); },
@@ -657,6 +665,7 @@ int main(int argc, char** argv) {
     phone_link.stop();
     if (touch) touch->stop();
     hub.close(); // nothing may start sound or picture again
+    reverse.stop();
     if (renderer) renderer->stop();
     decoder.stop();
     audio.stop();

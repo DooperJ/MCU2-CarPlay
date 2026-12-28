@@ -49,7 +49,7 @@ public:
     enum class Hit {
         None, OpenSettings, Done, FullscreenOn, Layout, Connection, Size, Fps, Codec, PairWireless, ConnectWireless, SwitchWifiOn, TogglePhone,
         ForgetWired, ForgetWireless, ForgetAll, // index = phone
-        ToggleAdvanced, BgRender, MediaPanel, ToggleStatus, Apply, CloseNote
+        ToggleAdvanced, ReverseRestore, BgRender, MediaPanel, ToggleStatus, Apply, CloseNote
     };
 
     struct HitBox {

@@ -434,6 +434,7 @@ void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
                 advanced_open_ = !advanced_open_;
                 if (advanced_open_) scroll_to_ = ScrollTo::Advanced;
                 break;
+            case Hit::ReverseRestore: draft_.reverse_restore = index == 1; break;
             case Hit::BgRender: draft_.bg_render = index == 1; break;
             case Hit::MediaPanel: draft_.media_panel = index == 1; break;
             case Hit::ToggleStatus:
@@ -486,7 +487,7 @@ void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
             }
         }
         if ((pressed >= Hit::Connection && pressed <= Hit::Codec) ||
-            pressed == Hit::BgRender || pressed == Hit::MediaPanel) {
+            pressed == Hit::ReverseRestore || pressed == Hit::BgRender || pressed == Hit::MediaPanel) {
             notice_.clear();
         }
     }
@@ -1352,9 +1353,10 @@ AppUi::PanelLayout AppUi::draw_panel(const PanelView& v) {
 
     {
         const Settings def;
-        const bool custom = v.draft.bg_render != def.bg_render || v.draft.media_panel != def.media_panel;
+        const bool custom = v.draft.bg_render != def.bg_render || v.draft.media_panel != def.media_panel ||
+                            v.draft.reverse_restore != def.reverse_restore;
         const float label_h = 38 * u, gap = 18 * u;
-        const RectF r = fold_card("高级设置", v.advanced_open, 2 * (label_h + 88 * 0.93f * u + gap) + 4 * u,
+        const RectF r = fold_card("高级设置", v.advanced_open, 3 * (label_h + 88 * 0.93f * u + gap) + 4 * u,
                                   custom ? "已自定义" : "默认", custom ? kAccent : kTextDim, Hit::ToggleAdvanced);
         if (v.advanced_open) {
             const float x = r.x + 22 * u, width = r.w - 44 * u;
@@ -1366,6 +1368,8 @@ AppUi::PanelLayout AppUi::draw_panel(const PanelView& v) {
                 pair(x, width, true, id, values, first_on, names, notes);
                 y += gap;
             };
+            option("倒车之后", Hit::ReverseRestore, {1, 0}, v.draft.reverse_restore,
+                   {"自动恢复", "不恢复"}, {"倒车画面关闭后打开", "要自己点图标"});
             option("收起后的画面", Hit::BgRender, {0, 1}, !v.draft.bg_render,
                    {"暂停刷新", "保持刷新"}, {"推荐", "展开即最新"});
             option("手机音乐播放时", Hit::MediaPanel, {1, 0}, v.draft.media_panel,

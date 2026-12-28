@@ -400,6 +400,10 @@ void EglRenderer::set_fullscreen(bool full) {
     wake_render_thread();
 }
 
+void EglRenderer::reopen() {
+    start_app(fullscreen_.load());
+}
+
 void EglRenderer::wake_render_thread() {
     if (wake_pipe_[1] >= 0) {
         char b = 1;

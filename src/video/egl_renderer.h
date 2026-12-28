@@ -54,6 +54,9 @@ public:
     // Thread-safe: card or full screen; takes effect at once if a window is open
     void set_fullscreen(bool full);
 
+    // Thread-safe: ask QtCar to show CarPlay again, in the mode last set
+    void reopen();
+
     // Thread-safe: toggle ~4 FPS background Pixmap refresh while collapsed
     void set_bg_render(bool enable);
 

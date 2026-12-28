@@ -8,6 +8,7 @@
 #include "config/phone_book.h"
 #include "config/settings.h"
 #include "input/touch_router.h"
+#include "app/reverse_restore.h"
 #include "app/window_mode.h"
 #include "input/three_finger_swipe.h"
 #include "ui/app_ui.h"
@@ -67,6 +68,10 @@ void test_settings_store() {
     s.fullscreen_on = false; // switched off: opens as a card
     CHECK(save_settings(path, s) && !load_settings(path).fullscreen);
     s.fullscreen = false;
+    CHECK(s.reverse_restore); // on unless switched off
+    s.reverse_restore = false;
+    CHECK(save_settings(path, s) && load_settings(path) == s);
+    s.reverse_restore = true;
     Settings adv_only = s;
     adv_only.bg_render = false;
     adv_only.media_panel = true;
@@ -440,6 +445,53 @@ void test_window_mode_choice() {
     std::printf("[PASS] test_window_mode_choice\n");
 }
 
+void test_reverse_restore() {
+    using R = ReverseRestore;
+    using A = R::Action;
+    CHECK(parse_gear("R") == Gear::Reverse && parse_gear("DI_GEAR_D") == Gear::Drive && parse_gear("Park") == Gear::Park);
+    CHECK(parse_gear("4") == Gear::Drive && parse_gear("<invalid>") == Gear::Unknown && parse_gear("") == Gear::Unknown);
+    const auto car = [](Gear g, bool camera, const char* app = "", bool brake = false) { return CarView{g, camera, brake, app}; };
+    { // reverse, drive, and only when the camera is gone
+        R r;
+        CHECK(!r.watching());
+        r.hidden(1000);
+        CHECK(r.watching() && r.update(car(Gear::Drive, false), 1200) == A::None); // the gear can come late
+        CHECK(r.update(car(Gear::Reverse, true), 1700) == A::None);
+        CHECK(r.update(car(Gear::Drive, true), 9000) == A::None);
+        CHECK(r.update(car(Gear::Drive, false), 9500) == A::None);
+        CHECK(r.update(car(Gear::Reverse, true), 10000) == A::None); // turning round
+        CHECK(r.update(car(Gear::Drive, false, "Cameras"), 12000) == A::None);
+        CHECK(r.update(car(Gear::Drive, false), 12500) == A::None);
+        CHECK(r.update(car(Gear::Drive, false), 13000) == A::Reopen);
+        CHECK(r.update(car(Gear::Drive, false), 14000) == A::None);
+        r.shown();
+        CHECK(!r.watching());
+    }
+    { // put away by the user
+        R r;
+        r.hidden(0);
+        r.update(car(Gear::Drive, false), 3000);
+        r.update(car(Gear::Drive, false), 4000);
+        CHECK(!r.watching());
+    }
+    // Parked, or another app opened meanwhile: stays closed. The gear may be unreadable.
+    for (const CarView& end : {car(Gear::Park, false), car(Gear::Unknown, false, "", true), car(Gear::Drive, false, "media")}) {
+        R r;
+        r.hidden(0);
+        r.update(car(Gear::Unknown, true), 500);
+        CHECK(r.update(end, 5000) == A::None && !r.watching());
+    }
+    { // no gear at all, and QtCar needs to be asked twice, not more
+        R r;
+        r.hidden(0);
+        r.update(car(Gear::Unknown, true), 500);
+        CHECK(r.update(car(Gear::Unknown, false), 5000) == A::Reopen);
+        CHECK(r.update(car(Gear::Unknown, false), 10000) == A::Reopen);
+        CHECK(r.update(car(Gear::Unknown, false), 15000) == A::None && !r.watching());
+    }
+    std::printf("[PASS] test_reverse_restore\n");
+}
+
 void test_three_finger_swipe() {
     using S = ThreeFingerSwipe;
     const auto at3 = [](int dx, int dy, int fingers = 3) {
@@ -708,10 +760,11 @@ void test_drawer_over_video() {
     CHECK(x.find(Hit::MediaPanel, 0).w >= 60 && x.find(Hit::MediaPanel, 0).h >= 48);
     save_shot("drawer-advanced", f, x.w, x.h);
     x.result = ApplyResult::Applied;
+    x.tap(Hit::ReverseRestore, 0);
     x.tap(Hit::BgRender, 1);
     x.tap(Hit::MediaPanel, 0);
     x.tap(Hit::Apply);
-    CHECK(x.applied.size() == 3 && x.applied[2].bg_render && !x.applied[2].media_panel);
+    CHECK(x.applied.size() == 3 && x.applied[2].bg_render && !x.applied[2].media_panel && !x.applied[2].reverse_restore);
     CHECK(x.settle().panel); // stays open, no reconnect / Page::Applying!
     x.ui.set_in_call(false);
     std::printf("[PASS] test_drawer_over_video\n");
@@ -1122,6 +1175,7 @@ int main(int argc, char** argv) {
     test_font_prefers_simplified();
     test_touch_router();
     test_waiting_page();
+    test_reverse_restore();
     test_three_finger_swipe();
     test_window_mode();
     test_window_mode_choice();
