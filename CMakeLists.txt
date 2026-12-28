@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.18)
 project(tesla_carplay VERSION 0.9.4 LANGUAGES C CXX)
-set(CARPLAY_VERSION_SUFFIX "-rc.1") # "" for a release; the tag is v<version><suffix>
+set(CARPLAY_VERSION_SUFFIX "-rc.2") # "" for a release; the tag is v<version><suffix>
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
