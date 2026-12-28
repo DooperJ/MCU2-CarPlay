@@ -43,6 +43,9 @@ constexpr const char* kCardApp = "tesla.carplay";     // folder names in webapp/
 constexpr const char* kFullApp = "tesla.carplayfull";
 constexpr const char* kCardTitle = "CarPlay";         // "title" in webapp.json, QtCar's name for them
 constexpr const char* kFullTitle = "CarPlay Full";
+// QtCar only takes startApp from an app that is open ("cannot trust request"), or from this name, which
+// it treats as the front display itself. For when neither of ours is open.
+constexpr const char* kDisplayRequester = "SemiDisplay";
 constexpr uint64_t kCollapseCooldownMs = 700; // keep live video rendering throughout ~350-400ms slide-out
 constexpr uint64_t kUiFrameStepMs = 16;       // ~60 Hz pacing for UI animations / forced redraws
 constexpr uint64_t kBgRenderIntervalMs = 250; // ~4 FPS low-power keep-fresh while collapsed (optional)
@@ -56,8 +59,8 @@ struct GeomState {
 };
 
 // Card and full screen are two apps for QtCar. Takes a moment: not for the render thread.
-void start_app(bool full) {
-    const std::string from = full ? kCardTitle : kFullTitle, to = full ? kFullTitle : kCardTitle;
+void start_app(const std::string& from, bool full) {
+    const std::string to = full ? kFullTitle : kCardTitle;
     std::thread([from, to] {
         const std::string out = run_output(
             "timeout 3 dbus-send --system --print-reply --reply-timeout=2500 --dest=com.tesla.CenterDisplayDbus "
@@ -401,7 +404,7 @@ void EglRenderer::set_fullscreen(bool full) {
 }
 
 void EglRenderer::reopen() {
-    start_app(fullscreen_.load());
+    start_app(kDisplayRequester, fullscreen_.load());
 }
 
 void EglRenderer::wake_render_thread() {
@@ -569,7 +572,7 @@ void EglRenderer::render_loop_composite() {
     };
     const std::string full_geom = geom_of(kFullApp);
     std::string geom = card_geom;
-    WindowMode mode({[](bool full) { start_app(full); },
+    WindowMode mode({[](bool full) { start_app(full ? kCardTitle : kFullTitle, full); },
                      [&](bool full) {
                          LOGI(kTag, "left full screen with the menu icon");
                          fullscreen_.store(full);
