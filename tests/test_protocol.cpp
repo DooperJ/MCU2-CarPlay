@@ -387,6 +387,47 @@ std::vector<Bytes> aac_tone(int rate, double hz, int units) {
     return out;
 }
 
+// The speed follows the phone's clock all the time; that must not be heard. A 7 kHz tone, as in an "s".
+void test_audio_mixer_clean_highs() {
+    AudioMixer mixer;
+    AudioFormat fmt{AudioCodecKind::Lpcm, 48000, 1, 100, "telephony"};
+    mixer.stream_started(100, fmt);
+    const double w = 2 * 3.14159265358979 * 7000 / 48000;
+    double phase = 0;
+    const auto push = [&](size_t frames) {
+        Bytes b(frames * 2);
+        for (size_t i = 0; i < frames; ++i, phase += w) {
+            const auto v = static_cast<int16_t>(std::lrint(10000 * std::sin(phase)));
+            b[i * 2] = static_cast<uint8_t>((v >> 8) & 0xff);
+            b[i * 2 + 1] = static_cast<uint8_t>(v & 0xff);
+        }
+        mixer.push_payload(100, fmt, b.data(), b.size());
+    };
+    push(960 * 8); // more than wanted: it speeds up
+    std::vector<int16_t> out(960 * 2);
+    double worst = 1e9;
+    for (int step = 0; step < 100; ++step) {
+        push(960);
+        CHECK(mixer.render_s16le(out.data(), 960));
+        if (step < 20) continue;
+        double total = 0, rest = 1e18;
+        for (int i = 0; i < 960; ++i) total += double(out[i * 2]) * out[i * 2];
+        for (int k = -40; k <= 40; ++k) { // the tone at the speed that fits best
+            const double v = w * (1 + k * 1e-4);
+            double c = 0, s = 0, cc = 0, ss = 0, cs = 0;
+            for (int i = 0; i < 960; ++i) {
+                const double a = std::cos(v * i), b = std::sin(v * i);
+                c += out[i * 2] * a; s += out[i * 2] * b; cc += a * a; ss += b * b; cs += a * b;
+            }
+            const double det = cc * ss - cs * cs;
+            rest = std::min(rest, total - (c * c * ss - 2 * c * s * cs + s * s * cc) / det);
+        }
+        worst = std::min(worst, 10 * std::log10(total / std::max(rest, 1e-3)));
+    }
+    CHECK(worst > 45); // straight lines between the samples: below 30
+    std::printf("[PASS] test_audio_mixer_clean_highs (%.0f dB)\n", worst);
+}
+
 void test_audio_mixer_aac_over_wifi() {
     for (int rate : {48000, 44100}) {
         AudioMixer mixer;
@@ -706,6 +747,7 @@ int main() {
     test_usbmux_concurrent_send();
     test_audio_mixer_ducking();
     test_audio_mixer_drift_and_priming();
+    test_audio_mixer_clean_highs();
     test_audio_mixer_aac_over_wifi();
     test_audio_mixer_wifi_restart();
     test_audio_mixer_lost_packets();

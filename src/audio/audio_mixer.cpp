@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <iterator>
 #include <opus/opus.h>
 #include <utility>
 
@@ -52,6 +53,35 @@ constexpr float kDuckTarget = 0.25f;                // -12 dB during AltAudio (n
 constexpr float kDuckStep = 1.0f / (48000.0f * 0.15f); // 150ms smooth ramp
 constexpr double kMaxDriftRatio = 0.0025;           // ±0.25% (~4 cents, completely inaudible)
 constexpr double kDriftDeadband = 0.00015;          // exact 1:1 passthrough near target
+
+// Between two samples: a windowed sinc over 16 of them. Straight lines were audible in the consonants of a
+// call while the speed follows the phone's clock (7 kHz: 29 dB above the distortion, now as clean as the codec).
+constexpr int kTaps = 16, kPhases = 256;
+constexpr int kCentre = kTaps / 2 - 1; // the samples before it have been played already
+
+struct SincTable {
+    float w[kPhases + 1][kTaps];
+    SincTable() {
+        constexpr double pi = 3.14159265358979323846;
+        for (int p = 0; p <= kPhases; ++p) {
+            double sum = 0;
+            for (int t = 0; t < kTaps; ++t) {
+                const double x = t - kCentre - static_cast<double>(p) / kPhases;
+                const double u = x / (kTaps / 2.0); // -1..1
+                const double window = std::fabs(u) >= 1 ? 0 : 0.42 + 0.5 * std::cos(pi * u) + 0.08 * std::cos(2 * pi * u);
+                const double s = std::fabs(x) < 1e-9 ? 1.0 : std::sin(pi * x) / (pi * x);
+                w[p][t] = static_cast<float>(s * window);
+                sum += s * window;
+            }
+            for (float& v : w[p]) v = static_cast<float>(v / sum);
+        }
+    }
+};
+static_assert(kCentre == 7, "AudioMixer::kPast");
+const SincTable& sinc_table() {
+    static const SincTable t;
+    return t;
+}
 
 // Lost packets
 constexpr int kMaxFilledMs = 1000;      // longer: the phone was away, not some packets
@@ -201,8 +231,10 @@ void AudioMixer::stream_started(int stream_type, const AudioFormat& fmt) {
     ch.fade_out_rem = 0;
     ch.underruns = 0;
     ch.tail.clear();
+    std::fill(std::begin(ch.past), std::end(ch.past), 0.0f);
     ch.last_packet.clear();
     ch.packet_frames = 0;
+    ch.level = {};
     if (stream_type != 101) last_logged_underruns_ = 0;
     configure_thresholds(ch, stream_type, fmt);
 }
@@ -212,6 +244,14 @@ void AudioMixer::stream_stopped(int stream_type) {
     auto it = channels_.find(stream_type);
     if (it != channels_.end()) {
         ChannelState& ch = it->second;
+        if (ch.level.voiced > 0) {
+            const double ms = 1000.0 * static_cast<double>(ch.packet_frames) / kOutRate;
+            LOGI(kTag, "%s from the phone: voice %.0f dB, peak %.0f dB, %.0f kbit/s, %llu of %llu packets with sound",
+                 ch.fmt.audio_type.c_str(), 10 * std::log10(ch.level.voiced_square / static_cast<double>(ch.level.voiced)),
+                 20 * std::log10(static_cast<double>(ch.level.peak) + 1e-9),
+                 8.0 * static_cast<double>(ch.level.voiced_bytes) / static_cast<double>(ch.level.voiced) / ms,
+                 static_cast<unsigned long long>(ch.level.voiced), static_cast<unsigned long long>(ch.level.packets));
+        }
         if (ch.primed) { // pause, next song: the sound fades instead of breaking off
             const float gain = stream_type == 101 ? 1.0f : main_duck_gain_;
             const size_t frames = std::min(kStopFadeFrames, ch.fifo.size() / 2);
@@ -376,6 +416,20 @@ void AudioMixer::push_payload(int stream_type, const AudioFormat& fmt, const uin
                                         pcm, 5760, 0);
         if (decoded > 0) {
             ch.packet_frames = static_cast<size_t>(decoded);
+            const int samples = decoded * std::max(1, fmt.channels);
+            double square = 0;
+            for (int i = 0; i < samples; ++i) {
+                square += pcm[i] * pcm[i];
+                ch.level.peak = std::max(ch.level.peak, std::fabs(pcm[i]));
+            }
+            square /= samples;
+            ++ch.level.packets;
+            ch.level.bytes += len;
+            if (square > 1e-5) {
+                ++ch.level.voiced;
+                ch.level.voiced_bytes += len;
+                ch.level.voiced_square += square;
+            }
             push_interleaved_48k_locked(ch, pcm, static_cast<size_t>(decoded), kOutRate, fmt.channels);
         }
     } else if (fmt.codec == AudioCodecKind::AacLc && ch.aac && ch.aac->ok()) {
@@ -457,6 +511,7 @@ bool AudioMixer::render_s16le(int16_t* out_s16le, size_t frames) {
         steps[kv.first] = step;
     }
 
+    const SincTable& sinc = sinc_table();
     auto alt_it = channels_.find(101);
     bool alt_has_data = (alt_it != channels_.end() && alt_it->second.primed && alt_it->second.fifo.size() >= 2);
 
@@ -476,23 +531,39 @@ bool AudioMixer::render_s16le(int16_t* out_s16le, size_t frames) {
             float l = 0.0f, r = 0.0f;
             bool got = false;
             if (ch.primed && ch.fifo.size() >= 2) {
+                const auto played = [&ch] {
+                    std::memmove(ch.past, ch.past + 2, sizeof(ch.past) - 2 * sizeof(float));
+                    ch.past[kPast * 2 - 2] = ch.fifo[0];
+                    ch.past[kPast * 2 - 1] = ch.fifo[1];
+                    ch.fifo.pop_front();
+                    ch.fifo.pop_front();
+                };
                 if (step == 1.0 && ch.out_pos == 0.0) {
-                    l = ch.fifo.front(); ch.fifo.pop_front();
-                    r = ch.fifo.front(); ch.fifo.pop_front();
+                    l = ch.fifo[0];
+                    r = ch.fifo[1];
+                    played();
                 } else {
-                    float l0 = ch.fifo[0];
-                    float r0 = ch.fifo[1];
-                    float l1 = (ch.fifo.size() >= 4) ? ch.fifo[2] : l0;
-                    float r1 = (ch.fifo.size() >= 4) ? ch.fifo[3] : r0;
-                    float frac = static_cast<float>(ch.out_pos);
-                    l = l0 + (l1 - l0) * frac;
-                    r = r0 + (r1 - r0) * frac;
+                    const double at = ch.out_pos * kPhases;
+                    const int phase = std::min(static_cast<int>(at), kPhases - 1);
+                    const float part = static_cast<float>(at - phase);
+                    const float* w0 = sinc.w[phase];
+                    const float* w1 = sinc.w[phase + 1];
+                    for (int t = 0; t < kTaps; ++t) {
+                        const float w = w0[t] + (w1[t] - w0[t]) * part;
+                        if (t < kCentre) {
+                            l += ch.past[t * 2] * w;
+                            r += ch.past[t * 2 + 1] * w;
+                        } else { // at the very end the last sample stands in for what is not there yet
+                            const size_t i = std::min(static_cast<size_t>(t - kCentre), ch.fifo.size() / 2 - 1) * 2;
+                            l += ch.fifo[i] * w;
+                            r += ch.fifo[i + 1] * w;
+                        }
+                    }
                     ch.out_pos += step;
                     int adv = static_cast<int>(std::floor(ch.out_pos));
                     ch.out_pos -= static_cast<double>(adv);
                     while (adv > 0 && ch.fifo.size() >= 2) {
-                        ch.fifo.pop_front();
-                        ch.fifo.pop_front();
+                        played();
                         --adv;
                     }
                     // Snap tiny residual back to exact 0 when returning to 1:1

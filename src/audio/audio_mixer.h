@@ -40,6 +40,8 @@ public:
     uint64_t main_underruns() const;
 
 private:
+    static constexpr int kPast = 7; // played samples the interpolation still needs
+
     struct ChannelState {
         AudioFormat fmt;
         OpusDecoder* opus = nullptr;
@@ -48,6 +50,7 @@ private:
         std::deque<float> fifo; // interleaved L,R at 48kHz
         double resamp_pos = 0.0;
         double out_pos = 0.0;       // fractional read cursor for adaptive clock-drift tracking
+        float past[kPast * 2] = {}; // the last played samples, oldest first
         double avg_fill_frames = 0.0;
         double fill_smoothing = 0.08;
         float prev_l = 0.0f;
@@ -68,6 +71,12 @@ private:
         std::vector<float> tail;    // the last decoded sound, before resampling
         size_t packet_frames = 0;   // of the last packet
         std::vector<uint8_t> last_packet; // AAC
+        // Opus, for the log: how loud and how finely coded the phone sends it. No sound is kept.
+        struct Level {
+            uint64_t packets = 0, bytes = 0, voiced = 0, voiced_bytes = 0; // voiced: louder than -50 dB
+            double voiced_square = 0;
+            float peak = 0;
+        } level;
     };
 
     static void open_decoder(ChannelState& ch, const AudioFormat& fmt);
