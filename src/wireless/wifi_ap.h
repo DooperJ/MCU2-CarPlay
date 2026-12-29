@@ -22,6 +22,7 @@ int channel_to_freq_mhz(int channel);
 // Wi-Fi client comes from the other side's beacons and has been wrong (36 for a network on 149).
 int wifi_chip_channel(const std::string& ifname);
 int parse_wl_chanspec(const std::string& wl_chanspec);
+bool parse_wl_bss_down(const std::string& wl_bss); // of `wl bss`: the chip itself says that it is off
 
 // A plain access point next to the car's own Wi-Fi client, run by the factory wpa_supplicant over D-Bus
 // (loads libdbus-1.so.3 at run time). Single steps only; when to do what is up to Hotspot.
@@ -48,7 +49,9 @@ public:
     // P2P groups left behind by an earlier version that was killed.
     void remove_old_groups();
 
-    bool exists(); // and wpa_supplicant runs it
+    // wpa_supplicant runs it and the chip sends it. One minute after the car joined a Wi-Fi that names another
+    // country, the kernel may switch the access point off without telling wpa_supplicant (seen in the car).
+    bool exists();
     const WifiApInfo& info() const { return info_; }
 
 private:

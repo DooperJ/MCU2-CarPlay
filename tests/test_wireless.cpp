@@ -541,6 +541,7 @@ int test_hotspot_gives_up() {
 int test_hotspot_parsers() {
     CHECK(parse_wl_chanspec("149/80 (0xe09b)\n") == 149 && parse_wl_chanspec("149l (0xd897)\n") == 149);
     CHECK(parse_wl_chanspec("6 (0x1006)\n") == 6);
+    CHECK(parse_wl_bss_down("down\n") && !parse_wl_bss_down("up\n") && !parse_wl_bss_down("") && !parse_wl_bss_down("wl: Unsupported\n"));
     CHECK(parse_wl_chanspec("") == 0 && parse_wl_chanspec("wl: wl driver adapter not found\n") == 0);
     CHECK(channel_to_freq_mhz(149) == 5745 && channel_to_freq_mhz(6) == 2437 && channel_to_freq_mhz(13) == 2472);
     CHECK(!parse_iw_joined("Not connected.\n") && !parse_iw_joined(""));

@@ -146,6 +146,8 @@ int parse_wl_chanspec(const std::string& wl_chanspec) {
     return std::atoi(wl_chanspec.c_str());
 }
 
+bool parse_wl_bss_down(const std::string& wl_bss) { return wl_bss.rfind("down", 0) == 0; }
+
 int wifi_chip_channel(const std::string& ifname) {
     return parse_wl_chanspec(run_output("timeout 3 wl -i " + ifname + " chanspec 2>/dev/null"));
 }
@@ -423,8 +425,16 @@ bool WifiAp::create(int channel, const std::string& ip_addr, uint16_t airplay_po
 }
 
 bool WifiAp::exists() {
-    return !path_.empty() && link_exists(kIfname) && connect() && get_string(path_, kWpaIface, "Ifname") == kIfname &&
-           get_string(path_, kWpaIface, "State") == "completed";
+    if (path_.empty() || !link_exists(kIfname) || !connect() || get_string(path_, kWpaIface, "Ifname") != kIfname ||
+        get_string(path_, kWpaIface, "State") != "completed") {
+        return false;
+    }
+    const auto off = [] { return parse_wl_bss_down(run_output(std::string("timeout 3 wl -i ") + kIfname + " bss 2>/dev/null")); };
+    if (!off()) return true;
+    ::usleep(500000); // not just in the middle of a change of channel
+    if (!off()) return true;
+    LOGW(kTag, "the Wi-Fi chip has switched the access point off");
+    return false;
 }
 
 bool WifiAp::install_ip_and_firewall(const std::string& ifname, const std::string& ip_addr,
