@@ -13,8 +13,7 @@ constexpr const char* kTag = "audio-rx";
 constexpr size_t kRtpHdrLen = 12;
 constexpr size_t kTagLen = 16;
 constexpr size_t kNonceLen = 8;
-constexpr int kMaxLatePackets = 8;           // more in a row: the phone counts from another number now
-constexpr uint64_t kLostLogIntervalMs = 10000;
+constexpr int kFarAway = 256;                // packets ahead or behind: the phone counts from another number now
 constexpr uint64_t kLongWaitMs = 60;
 } // namespace
 
@@ -68,112 +67,88 @@ std::pair<uint16_t, uint16_t> AudioStream::open(StartedCb on_started, PayloadCb 
     started_ = false;
     rx_ok_ = 0;
     rx_err_ = 0;
-    rx_lost_ = 0;
-    missing_ = 0;
-    late_ = 0;
-    logged_lost_ = 0;
-    last_lost_log_ms_ = 0;
     last_rx_ms_ = 0;
     longest_wait_ms_ = 0;
     long_waits_ = 0;
 
-    data_sock_ = stack_.bind_udp(0, [this](const Ip6Endpoint& from, const uint8_t* data, size_t len) {
-        on_data_udp(from, data, len);
-    });
-    ctrl_sock_ = stack_.bind_udp(0, [this](const Ip6Endpoint& from, const uint8_t* data, size_t len) {
-        if (resend_) resend_->on_control(from.port, data, len, now_ms());
-    });
+    // The phone may answer a request for lost packets on either port.
+    const auto on_udp = [this](const Ip6Endpoint&, const uint8_t* data, size_t len) { this->on_udp(data, len); };
+    data_sock_ = stack_.bind_udp(0, on_udp);
+    ctrl_sock_ = stack_.bind_udp(0, on_udp);
     if (!data_sock_ || !ctrl_sock_) {
         close();
         return {0, 0};
     }
-    resend_ = std::make_unique<ResendRequests>(
-        fmt_.stream_type, phone_control.port, key_,
-        [this, phone_control](const uint8_t* data, size_t len, bool from_data) {
-            const auto& sock = from_data ? data_sock_ : ctrl_sock_;
-            return sock && sock->send_to_now(phone_control, data, len);
-        });
+    ResendRequests::SendFn send;
+    if (phone_control.port != 0) {
+        send = [this, phone_control](const uint8_t* data, size_t len) {
+            return ctrl_sock_ && ctrl_sock_->send_to_now(phone_control, data, len);
+        };
+    }
+    resend_ = std::make_unique<ResendRequests>(std::move(send));
     return {data_sock_->local_port(), ctrl_sock_->local_port()};
 }
 
 void AudioStream::close() {
-    if (data_sock_ && rx_ok_ > 0) {
-        LOGI(kTag, "audio type=%d ended: %llu packets, %llu lost, %llu not decrypted, longest wait %llu ms, %llu waits over 60 ms",
-             fmt_.stream_type,
-             static_cast<unsigned long long>(rx_ok_), static_cast<unsigned long long>(rx_lost_),
-             static_cast<unsigned long long>(rx_err_), static_cast<unsigned long long>(longest_wait_ms_),
-             static_cast<unsigned long long>(long_waits_));
-        if (resend_) resend_->finish();
+    if (resend_ && rx_ok_ > 0) {
+        const auto n = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+        const auto& r = resend_->stats();
+        LOGI(kTag, "audio type=%d ended: %llu packets, %llu not decrypted, longest wait %llu ms, %llu waits over 60 ms; "
+                   "%llu lost, %llu came back (%llu ms on average, %llu at most), %llu never, %llu not asked for, %llu requests",
+             fmt_.stream_type, n(rx_ok_), n(rx_err_), n(longest_wait_ms_), n(long_waits_), n(r.lost), n(r.came_back),
+             n(r.came_back ? r.sum_ms / r.came_back : 0), n(r.slowest_ms), n(r.gave_up), n(r.not_asked), n(r.requests));
     }
     resend_.reset();
     if (data_sock_) { data_sock_->close_now(); data_sock_.reset(); }
     if (ctrl_sock_) { ctrl_sock_->close_now(); ctrl_sock_.reset(); }
 }
 
-void AudioStream::on_data_udp(const Ip6Endpoint& from, const uint8_t* wire, size_t len) {
-    if (resend_ && ResendRequests::is_answer(wire, len)) { // to a request sent from this port
-        resend_->on_control(from.port, wire, len, now_ms());
-        return;
-    }
-    if (len < kRtpHdrLen + kTagLen + kNonceLen) return;
-    size_t sealed_len = len - kRtpHdrLen - kNonceLen;
+void AudioStream::poll_timers(uint64_t now) {
+    if (resend_) resend_->tick(now);
+}
+
+void AudioStream::on_udp(const uint8_t* data, size_t len) {
+    if (ResendRequests::is_answer(data, len)) on_rtp(data + 4, len - 4);
+    else on_rtp(data, len);
+}
+
+void AudioStream::on_rtp(const uint8_t* wire, size_t len) {
+    if (len < kRtpHdrLen + kTagLen + kNonceLen) return; // or an answer without a packet: the phone has it no more
+    const size_t sealed_len = len - kRtpHdrLen - kNonceLen;
     const uint8_t* aad = wire + 4; // timestamp + SSRC (8 bytes)
     Bytes nonce(12, 0);
     std::memcpy(nonce.data() + 4, wire + len - kNonceLen, kNonceLen);
-    uint32_t sample = read_u32_be(wire + 4);
-    const uint16_t seq = read_u16_be(wire + 2);
-    const uint16_t gap = static_cast<uint16_t>(seq - next_seq_);
-    if (rx_ok_ == 0) {
-        next_seq_ = static_cast<uint16_t>(seq + 1);
-    } else if (gap < 0x8000) {
-        if (gap > 0 && resend_) resend_->on_missing(next_seq_, gap, now_ms());
-        rx_lost_ += gap;
-        missing_ += gap;
-        late_ = 0;
-        next_seq_ = static_cast<uint16_t>(seq + 1);
-    } else if (++late_ <= kMaxLatePackets) {
-        if (resend_) resend_->on_late(seq, now_ms());
-        return; // a duplicate, or its place has been filled already
-    } else {
-        late_ = 0;
-        missing_ = 0;
-        next_seq_ = static_cast<uint16_t>(seq + 1);
-    }
-
-    auto plain = chacha_open(key_, nonce, wire + kRtpHdrLen, sealed_len, aad, 8);
-    if (!plain) {
-        if (rx_ok_ > 0) ++missing_;
-        if (++rx_err_ == 1) {
-            LOGW(kTag, "audio type=%d decrypt failed len=%zu", fmt_.stream_type, len);
-        }
+    const auto plain = chacha_open(key_, nonce, wire + kRtpHdrLen, sealed_len, aad, 8);
+    if (!plain) { // as good as lost
+        if (++rx_err_ == 1) LOGW(kTag, "audio type=%d decrypt failed len=%zu", fmt_.stream_type, len);
         return;
     }
+
     const uint64_t now = now_ms();
-    if (last_rx_ms_ != 0) {
-        longest_wait_ms_ = std::max(longest_wait_ms_, now - last_rx_ms_);
-        if (now - last_rx_ms_ > kLongWaitMs) ++long_waits_;
+    const uint16_t seq = read_u16_be(wire + 2);
+    const auto ahead = static_cast<int16_t>(seq - next_seq_);
+    if (rx_ok_ == 0 || ahead >= 0 || ahead < -kFarAway) {
+        if (rx_ok_ > 0 && ahead > 0) resend_->missing(next_seq_, static_cast<size_t>(ahead), now);
+        next_seq_ = static_cast<uint16_t>(seq + 1);
+        if (last_rx_ms_ != 0) {
+            longest_wait_ms_ = std::max(longest_wait_ms_, now - last_rx_ms_);
+            if (now - last_rx_ms_ > kLongWaitMs) ++long_waits_;
+        }
+        last_rx_ms_ = now;
+    } else {
+        resend_->arrived(seq, now);
     }
-    last_rx_ms_ = now;
-    if (resend_) resend_->on_packet(seq, now);
     if (++rx_ok_ <= 2) {
         LOGI(kTag, "audio type=%d (%s) pkt=%llu payload=%zuB rate=%d ch=%d",
              fmt_.stream_type, fmt_.audio_type.c_str(),
              static_cast<unsigned long long>(rx_ok_), plain->size(),
              fmt_.sample_rate, fmt_.channels);
     }
-    if (rx_lost_ > logged_lost_ && now_ms() - last_lost_log_ms_ >= kLostLogIntervalMs) {
-        LOGI(kTag, "audio type=%d: %llu packets lost (%llu of %llu so far)", fmt_.stream_type,
-             static_cast<unsigned long long>(rx_lost_ - logged_lost_), static_cast<unsigned long long>(rx_lost_),
-             static_cast<unsigned long long>(rx_lost_ + rx_ok_));
-        logged_lost_ = rx_lost_;
-        last_lost_log_ms_ = now_ms();
-    }
     if (!started_) {
         started_ = true;
-        if (on_started_) on_started_(sample);
+        if (on_started_) on_started_(read_u32_be(wire + 4));
     }
-    const int lost = std::exchange(missing_, 0);
-    if (on_payload_) on_payload_(plain->data(), plain->size(), sample, lost);
+    if (on_payload_) on_payload_(plain->data(), plain->size(), seq);
 }
 
 // --- MicPacketizer ---

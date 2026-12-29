@@ -73,8 +73,8 @@ void AudioEngine::on_audio_started(int stream_type, const AudioFormat& fmt) {
 }
 
 void AudioEngine::on_audio_payload(int stream_type, const AudioFormat& fmt,
-                                   const uint8_t* data, size_t len, int lost) {
-    mixer_.push_payload(stream_type, fmt, data, len, lost);
+                                   const uint8_t* data, size_t len, uint16_t seq) {
+    mixer_.push_packet(stream_type, fmt, seq, data, len);
 }
 
 void AudioEngine::on_audio_stopped(int stream_type) {
@@ -255,8 +255,8 @@ void AudioEngine::playback_loop() {
         bool has_streams = mixer_.has_active_streams();
         if (!has_streams) {
             if (idle_since_ms == 0) idle_since_ms = now;
-            // The sound has faded out in what the sound card still holds (160ms). Cutting that off would be
-            // heard as a click, so drop/prepare only afterwards: the next SETUP starts with a clean prefill.
+            // Let the sound card play what it still holds (160ms), then drop/prepare: the next stream starts
+            // with a clean prefill.
             if (pcm && !needs_prefill && (now - idle_since_ms >= 250)) {
                 snd_pcm_drop(pcm);
                 snd_pcm_prepare(pcm);
@@ -285,14 +285,13 @@ void AudioEngine::playback_loop() {
         }
 
         if (needs_prefill) {
-            // Wait until AudioMixer has accumulated its prime threshold (140ms media / 40ms voice)
-            // before writing into ALSA — prevents empty ALSA ring buffer from burst-draining FIFO!
-            if (!mixer_.has_primed_audio()) {
+            // The first packet of a stream has its whole delay before it in the mixer: start at once.
+            if (!mixer_.has_queued_audio()) {
                 ::usleep(5000);
                 continue;
             }
-            // Write ONE controlled initial cushion into ALSA without ever draining AudioMixer
-            // below ~50ms (especially important right after a media1bridge UP<->DOWN switch!).
+            // Write ONE controlled initial cushion into ALSA (AudioMixer counts on 80ms), less if the mixer
+            // has little left, as after a media1bridge UP<->DOWN switch.
             size_t avail_frames = mixer_.max_buffered_frames();
             int prefill_chunks = 1;
             if (avail_frames >= 6240) prefill_chunks = 4;      // >=130ms -> write 80ms, keep >=50ms

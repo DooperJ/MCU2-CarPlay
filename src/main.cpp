@@ -369,8 +369,8 @@ int main(int argc, char** argv) {
             media_panel->on_media_audio_started();
         }
     };
-    ap_cbs.on_audio_payload = [&](int stype, const AudioFormat& fmt, const uint8_t* data, size_t len, int lost) {
-        audio.on_audio_payload(stype, fmt, data, len, lost);
+    ap_cbs.on_audio_payload = [&](int stype, const AudioFormat& fmt, const uint8_t* data, size_t len, uint16_t seq) {
+        audio.on_audio_payload(stype, fmt, data, len, seq);
     };
     ap_cbs.on_audio_stopped = [&](int stype) {
         audio.on_audio_stopped(stype);

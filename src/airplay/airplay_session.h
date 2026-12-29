@@ -73,7 +73,7 @@ struct AirPlayCallbacks {
     std::function<void(const Bytes& nalus)> on_video_frame;
     std::function<void(int stream_type, const AudioFormat& fmt)> on_audio_started;
     std::function<void(int stream_type, const AudioFormat& fmt, const uint8_t* payload, size_t len,
-                       int lost)> on_audio_payload; // `lost`: packets missing right before this one
+                       uint16_t seq)> on_audio_payload; // in the order they arrive, lost ones later
     std::function<void(int stream_type)> on_audio_stopped;
     std::function<void(const MicUplinkConfig& cfg)> on_mic_started;
     std::function<void()> on_mic_stopped;

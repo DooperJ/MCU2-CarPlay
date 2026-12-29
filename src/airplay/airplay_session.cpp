@@ -20,6 +20,9 @@ constexpr int kStreamMainHighAudio = 102;
 constexpr int kStreamMainScreen = 110;
 constexpr int kStreamData = 130;
 constexpr uint64_t kCarPlayFeatures = 0x615653aee2ULL;
+// From leaving our sound channel until it is heard: 171 ms, measured in the car with its microphone
+// (tools/probes/audio-latency in the workspace; a little less, as the microphone's own way is in it).
+constexpr int kCarOutputLatencyMicros = 170000;
 } // namespace
 
 AirPlayServer::AirPlayServer(INetStack& stack, const MfiAuth& mfi, AirPlayPairingStore& store,
@@ -67,6 +70,7 @@ void AirPlayServer::stop_listening() {
 
 void AirPlayServer::poll_timers(uint64_t now) {
     if (ntp_) ntp_->poll_send(now);
+    for (auto& kv : audio_streams_) kv.second->poll_timers(now);
     // The phone answers our clock requests every second, whatever is on screen. Only trust the
     // silence of one that has answered before.
     if (cfg_.peer_timeout_ms == 0 || !ntp_ || ntp_->last_rx_ms() == 0) return;
@@ -316,7 +320,7 @@ PlistValue AirPlayServer::build_info_plist() const {
         PlistValue e = PlistValue::make_dict();
         e.set("type", PlistValue::make_int(type));
         e.set("inputLatencyMicros", PlistValue::make_int(0));
-        e.set("outputLatencyMicros", PlistValue::make_int(0));
+        e.set("outputLatencyMicros", PlistValue::make_int(kCarOutputLatencyMicros));
         if (atype) e.set("audioType", PlistValue::make_string(atype));
         return e;
     };
@@ -491,7 +495,6 @@ RtspResponse AirPlayServer::handle_setup(const RtspRequest& req) {
                 uint64_t fbits = entry.get("audioFormat") ? entry.get("audioFormat")->as_uint() : 0;
                 int lat_ms = entry.get("audioLatencyMs") ? static_cast<int>(entry.get("audioLatencyMs")->as_int()) : 0;
                 AudioFormat fmt = AudioFormat::from_bits(fbits, stype, atype_lo);
-                fmt.latency_ms = lat_ms;
 
                 // Tear down any existing stream of same type
                 if (audio_streams_.count(stype)) {
@@ -564,9 +567,9 @@ RtspResponse AirPlayServer::handle_setup(const RtspRequest& req) {
                             }
                             if (cbs_.on_audio_started) cbs_.on_audio_started(stype, fmt);
                         },
-                        [this, stype, fmt](const uint8_t* payload, size_t len, uint32_t, int lost) {
+                        [this, stype, fmt](const uint8_t* payload, size_t len, uint16_t seq) {
                             last_rx_ms_ = now_ms();
-                            if (cbs_.on_audio_payload) cbs_.on_audio_payload(stype, fmt, payload, len, lost);
+                            if (cbs_.on_audio_payload) cbs_.on_audio_payload(stype, fmt, payload, len, seq);
                         },
                         phone_control);
                     if (dport > 0 && cport > 0) {

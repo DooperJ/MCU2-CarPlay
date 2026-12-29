@@ -29,7 +29,7 @@ public:
 
     // Playback feed (thread-safe, called from AirPlay lwIP thread)
     void on_audio_started(int stream_type, const AudioFormat& fmt);
-    void on_audio_payload(int stream_type, const AudioFormat& fmt, const uint8_t* data, size_t len, int lost);
+    void on_audio_payload(int stream_type, const AudioFormat& fmt, const uint8_t* data, size_t len, uint16_t seq);
     void on_audio_stopped(int stream_type);
 
     // On-demand microphone uplink (thread-safe)

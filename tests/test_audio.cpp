@@ -1,0 +1,570 @@
+#include "airplay/audio_stream.h"
+#include "airplay/hap_crypto.h"
+#include "audio/audio_mixer.h"
+#include "phone_audio.h"
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavutil/channel_layout.h>
+}
+#include <opus/opus.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace carplay;
+
+#define CHECK(cond)                                                              \
+    do {                                                                         \
+        if (!(cond)) {                                                           \
+            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            std::exit(1);                                                        \
+        }                                                                        \
+    } while (0)
+
+namespace {
+constexpr size_t kPeriod = 960; // 20 ms, as the sound card is fed
+
+AudioFormat lpcm(int type, const char* audio_type, int channels = 1) {
+    return {AudioCodecKind::Lpcm, 48000, channels, type, audio_type};
+}
+
+Bytes samples(size_t count, int16_t value) {
+    Bytes b(count * 2);
+    for (size_t i = 0; i < count; ++i) write_u16_be(b.data() + i * 2, static_cast<uint16_t>(value));
+    return b;
+}
+
+// What AudioEngine does: 80 ms at once, then 20 ms every 20 ms.
+struct Speaker {
+    AudioMixer& mixer;
+    bool on = false;
+    std::vector<int16_t> left{}, right{};
+
+    bool play(int periods = 1) {
+        bool any = false;
+        int16_t out[kPeriod * 2];
+        for (; periods > 0; --periods) {
+            any = mixer.render_s16le(out, kPeriod);
+            for (size_t i = 0; i < kPeriod; ++i) {
+                left.push_back(out[i * 2]);
+                right.push_back(out[i * 2 + 1]);
+            }
+        }
+        return any;
+    }
+    void tick() {
+        if (on) play();
+        else if ((on = mixer.has_queued_audio())) play(4);
+    }
+};
+
+void test_navigation_lowers_music() {
+    AudioMixer mixer;
+    Speaker speaker{mixer};
+    const Bytes loud = samples(kPeriod, 16384), nothing = samples(kPeriod, 0);
+    for (int i = 0; i < 100; ++i) {
+        mixer.push_packet(100, lpcm(100, "media"), static_cast<uint16_t>(i), loud.data(), loud.size());
+        if (i == 40) mixer.stream_started(101, lpcm(101, "alert"));
+        if (i >= 40 && i < 70) mixer.push_packet(101, lpcm(101, "alert"), static_cast<uint16_t>(i), nothing.data(), nothing.size());
+        if (i == 70) mixer.stream_stopped(101);
+        speaker.tick();
+    }
+    const auto at = [&](int period) { return speaker.left[static_cast<size_t>(period) * kPeriod]; };
+    CHECK(at(40) == 16384 && std::abs(at(65) - 4096) < 20 && at(98) == 16384);
+    std::printf("[PASS] test_navigation_lowers_music\n");
+}
+
+// Every packet carries its own number as its sound: what is heard shows which packet was played where.
+void test_places_in_the_queue() {
+    for (const int type : {100, 102}) {
+        AudioMixer mixer;
+        Speaker speaker{mixer};
+        const AudioFormat fmt = lpcm(type, "media");
+        CHECK(AudioMixer::delay_ms(fmt) == (type == 102 ? 1000 : 250));
+        const auto push = [&](int i) {
+            const Bytes b = samples(kPeriod, static_cast<int16_t>(100 + i));
+            mixer.push_packet(type, fmt, static_cast<uint16_t>(65500 + i), b.data(), b.size()); // over the end of the numbers
+        };
+        for (int i = 0; i < 100; ++i) {
+            if (i == 50) push(52);                 // overtakes two
+            else if (i == 52) push(50);
+            else if (i == 60 || i == 61) {}        // lost, come back
+            else if (i == 70) {}                   // lost for good
+            else push(i);
+            if (i == 64) push(61), push(60);
+            if (i == 65) push(60);                 // twice
+            speaker.tick();
+        }
+        mixer.stream_stopped(type);
+        while (speaker.play()) {}
+        // The delay, and the 80 ms that went into the sound card at once, before the first packet
+        const auto first = static_cast<size_t>(std::find(speaker.left.begin(), speaker.left.end(), 100) - speaker.left.begin());
+        CHECK(first == (type == 102 ? 54 : 17) * kPeriod);
+        for (size_t i = 0; i < 100 * kPeriod; ++i) {
+            const int number = static_cast<int>(i / kPeriod);
+            CHECK(speaker.left[first + i] == (number == 70 ? 0 : 100 + number));
+        }
+        const auto r = mixer.report();
+        CHECK(r.played == 99 && r.missing == 1 && r.interruptions == 1 && std::abs(r.interrupted_ms - 20) < 0.01);
+        CHECK(!mixer.has_active_streams() && !mixer.has_queued_audio());
+    }
+    std::printf("[PASS] test_places_in_the_queue\n");
+}
+
+// Nothing comes for longer than the delay: the sound stands still, nothing is left out, and it goes on at once.
+void test_empty_queue() {
+    AudioMixer mixer;
+    Speaker speaker{mixer};
+    const AudioFormat fmt = lpcm(100, "telephony");
+    int sent = 0;
+    const auto push = [&] {
+        const Bytes b = samples(kPeriod, static_cast<int16_t>(100 + sent));
+        mixer.push_packet(100, fmt, static_cast<uint16_t>(sent++), b.data(), b.size());
+    };
+    for (int i = 0; i < 120; ++i) {
+        if (i < 50 || i > 60) push();            // away for 11 packets, which come all at once
+        if (i == 60) while (sent <= 60) push();
+        speaker.tick();
+    }
+    const auto r = mixer.report();
+    CHECK(r.interruptions == 1 && r.missing == 0 && r.skipped == 0 && r.late == 0);
+    CHECK(r.interrupted_ms > 10 && r.interrupted_ms < 30);
+    int last = 0;
+    for (const int16_t v : speaker.left) { // every number, in order
+        if (v < 100) continue;
+        CHECK(v == 100 + last || v == 100 + last + 1);
+        last = v - 100;
+    }
+    CHECK(last > 100);
+    // The queue is longer now. Within a minute it is back to the delay.
+    CHECK(mixer.max_buffered_frames() > 170 * 48);
+    for (int i = 0; i < 3000; ++i) push(), speaker.tick();
+    CHECK(mixer.max_buffered_frames() < 160 * 48 && mixer.max_buffered_frames() > 110 * 48);
+    CHECK(mixer.report().interruptions == 1);
+    std::printf("[PASS] test_empty_queue (stood still for %.0f ms)\n", r.interrupted_ms);
+}
+
+// Pause and next song: what has arrived is played, then the new stream after its own delay.
+void test_stream_ends() {
+    AudioMixer mixer;
+    Speaker speaker{mixer};
+    const AudioFormat fmt = lpcm(102, "media");
+    const Bytes one = samples(kPeriod, 1000), two = samples(kPeriod, 2000);
+    mixer.stream_started(102, fmt);
+    for (int i = 0; i < 100; ++i) mixer.push_packet(102, fmt, static_cast<uint16_t>(i), one.data(), one.size()), speaker.tick();
+    mixer.stream_stopped(102);
+    CHECK(mixer.has_active_streams() && mixer.has_queued_audio()); // or nobody would fetch the end
+    for (int i = 0; i < 15; ++i) speaker.tick();
+    mixer.stream_started(102, fmt);
+    for (int i = 0; i < 100; ++i) mixer.push_packet(102, fmt, static_cast<uint16_t>(7 + i), two.data(), two.size()), speaker.tick();
+    mixer.stream_stopped(102);
+    while (speaker.play()) {}
+    CHECK(!mixer.has_active_streams());
+    CHECK(std::count(speaker.left.begin(), speaker.left.end(), 1000) == 100 * 960);
+    CHECK(std::count(speaker.left.begin(), speaker.left.end(), 2000) == 100 * 960);
+    CHECK(std::is_sorted(speaker.left.begin(), std::find(speaker.left.begin(), speaker.left.end(), 1000)));
+    CHECK(mixer.report().interruptions == 0);
+    // Shorter than the delay: played all the same.
+    mixer.push_packet(100, lpcm(100, "alert"), 0, one.data(), one.size());
+    mixer.stream_stopped(100);
+    speaker.left.clear();
+    while (speaker.play()) {}
+    CHECK(std::count(speaker.left.begin(), speaker.left.end(), 1000) == 960);
+    std::printf("[PASS] test_stream_ends\n");
+}
+
+// The phone counts anew, was away for long, or sends far too much: back to the delay, never silent for good.
+void test_numbers_jump() {
+    for (const int jump : {-20000, -300, 300, 20000}) {
+        AudioMixer mixer;
+        Speaker speaker{mixer};
+        const AudioFormat fmt = lpcm(100, "media");
+        const Bytes b = samples(kPeriod, 1000);
+        for (int i = 0; i < 200; ++i) {
+            mixer.push_packet(100, fmt, static_cast<uint16_t>(30000 + i + (i >= 100 ? jump : 0)), b.data(), b.size());
+            speaker.tick();
+        }
+        for (size_t i = 125 * kPeriod; i < speaker.left.size(); ++i) CHECK(speaker.left[i] == 1000);
+        CHECK(mixer.report().interruptions == 1 && mixer.max_buffered_frames() <= 290 * 48);
+    }
+    AudioMixer mixer;
+    const AudioFormat fmt = lpcm(100, "telephony");
+    const Bytes b = samples(kPeriod, 1000);
+    for (int i = 0; i < 100; ++i) mixer.push_packet(100, fmt, static_cast<uint16_t>(i), b.data(), b.size());
+    CHECK(mixer.report().skipped > 0 && mixer.max_buffered_frames() <= 340 * 48);
+    std::printf("[PASS] test_numbers_jump\n");
+}
+
+// Raw AAC-LC access units as the iPhone sends them over Wi-Fi: a tone on the left, silence on the right.
+std::vector<Bytes> aac_tone(int rate, double hz, int units) {
+    const AVCodec* codec = avcodec_find_encoder(AV_CODEC_ID_AAC);
+    CHECK(codec != nullptr);
+    AVCodecContext* c = avcodec_alloc_context3(codec);
+    c->sample_rate = rate;
+    c->sample_fmt = AV_SAMPLE_FMT_FLTP;
+    c->bit_rate = 192000;
+    c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    av_channel_layout_default(&c->ch_layout, 2);
+    CHECK(avcodec_open2(c, codec, nullptr) == 0);
+    // What the decoder has to assume without being told: plain LC, this rate, stereo.
+    CHECK(c->extradata_size >= 2 && c->extradata[0] == (rate == 44100 ? 0x12 : 0x11) &&
+          c->extradata[1] == (rate == 44100 ? 0x10 : 0x90));
+    AVFrame* f = av_frame_alloc();
+    AVPacket* p = av_packet_alloc();
+    std::vector<Bytes> out;
+    for (int64_t n = 0; static_cast<int>(out.size()) < units; n += 1024) {
+        f->nb_samples = 1024;
+        f->format = c->sample_fmt;
+        f->sample_rate = rate;
+        f->pts = n;
+        av_channel_layout_copy(&f->ch_layout, &c->ch_layout);
+        CHECK(av_frame_get_buffer(f, 0) == 0);
+        for (int i = 0; i < 1024; ++i) {
+            reinterpret_cast<float*>(f->data[0])[i] = 0.5f * static_cast<float>(std::sin(2 * M_PI * hz * static_cast<double>(n + i) / rate));
+            reinterpret_cast<float*>(f->data[1])[i] = 0;
+        }
+        CHECK(avcodec_send_frame(c, f) == 0);
+        av_frame_unref(f);
+        while (avcodec_receive_packet(c, p) == 0) {
+            out.emplace_back(p->data, p->data + p->size);
+            av_packet_unref(p);
+        }
+    }
+    av_packet_free(&p);
+    av_frame_free(&f);
+    avcodec_free_context(&c);
+    return out;
+}
+
+// The speed follows the phone's clock all the time; that must not be heard. A 7 kHz tone, as in an "s".
+void test_clean_highs() {
+    AudioMixer mixer;
+    AudioFormat fmt{AudioCodecKind::Lpcm, 48000, 1, 100, "telephony"};
+    mixer.stream_started(100, fmt);
+    uint16_t seq = 0;
+    const double w = 2 * 3.14159265358979 * 7000 / 48000;
+    double phase = 0;
+    const auto push = [&](size_t frames) {
+        Bytes b(frames * 2);
+        for (size_t i = 0; i < frames; ++i, phase += w) {
+            const auto v = static_cast<int16_t>(std::lrint(10000 * std::sin(phase)));
+            b[i * 2] = static_cast<uint8_t>((v >> 8) & 0xff);
+            b[i * 2 + 1] = static_cast<uint8_t>(v & 0xff);
+        }
+        mixer.push_packet(100, fmt, seq++, b.data(), b.size());
+    };
+    for (int i = 0; i < 6; ++i) push(960); // more than wanted: it speeds up
+    std::vector<int16_t> out(960 * 2);
+    double worst = 1e9;
+    for (int step = 0; step < 400; ++step) {
+        push(960);
+        CHECK(mixer.render_s16le(out.data(), 960));
+        if (step < 270) continue;
+        double total = 0, rest = 1e18;
+        for (int i = 0; i < 960; ++i) total += double(out[i * 2]) * out[i * 2];
+        for (int k = -40; k <= 40; ++k) { // the tone at the speed that fits best
+            const double v = w * (1 + k * 1e-4);
+            double c = 0, s = 0, cc = 0, ss = 0, cs = 0;
+            for (int i = 0; i < 960; ++i) {
+                const double a = std::cos(v * i), b = std::sin(v * i);
+                c += out[i * 2] * a; s += out[i * 2] * b; cc += a * a; ss += b * b; cs += a * b;
+            }
+            const double det = cc * ss - cs * cs;
+            rest = std::min(rest, total - (c * c * ss - 2 * c * s * cs + s * s * cc) / det);
+        }
+        worst = std::min(worst, 10 * std::log10(total / std::max(rest, 1e-3)));
+    }
+    CHECK(worst > 45); // straight lines between the samples: below 30
+    std::printf("[PASS] test_clean_highs (%.0f dB)\n", worst);
+}
+
+// Music over Wi-Fi: in batches, one AAC packet lost for good.
+void test_aac() {
+    for (const int rate : {48000, 44100}) {
+        AudioMixer mixer;
+        Speaker speaker{mixer};
+        const AudioFormat fmt = AudioFormat::from_bits(rate == 48000 ? 0x800000 : 0x400000, 102, "media");
+        CHECK(fmt.codec == AudioCodecKind::AacLc && fmt.sample_rate == rate);
+        const auto units = aac_tone(rate, 1000.0, 600);
+        size_t sent = 0;
+        for (int period = 0; period < 600; ++period) {
+            const auto due = std::min(units.size(), static_cast<size_t>((period + 1) * rate / 50.0 / 1024.0));
+            if (period % 21 == 20) for (; sent < due; ++sent) {
+                if (sent != 200) mixer.push_packet(102, fmt, static_cast<uint16_t>(sent), units[sent].data(), units[sent].size());
+            }
+            speaker.tick();
+        }
+        const auto r = mixer.report();
+        CHECK(r.interruptions == 1 && r.missing == 1);
+        // One second from the middle: pitch, level, and the right channel stays quiet.
+        int crossings = 0;
+        double sum = 0, sum_r = 0;
+        for (size_t i = 48000 * 8; i < 48000 * 9; ++i) {
+            crossings += speaker.left[i - 1] < 0 && speaker.left[i] >= 0;
+            sum += static_cast<double>(speaker.left[i]) * speaker.left[i];
+            sum_r += static_cast<double>(speaker.right[i]) * speaker.right[i];
+        }
+        const double rms = std::sqrt(sum / 48000) / 32768.0;
+        CHECK(crossings >= 990 && crossings <= 1010);
+        CHECK(rms > 0.33 && rms < 0.38); // 0.5 / sqrt(2)
+        CHECK(std::sqrt(sum_r / 48000) / 32768.0 < 0.01);
+        // Damaged packets stay silent, the stream goes on.
+        const Bytes junk(100, 0xff);
+        mixer.push_packet(102, fmt, static_cast<uint16_t>(sent), junk.data(), junk.size());
+        mixer.push_packet(102, fmt, static_cast<uint16_t>(sent + 1), units[0].data(), units[0].size());
+        mixer.stream_stopped(102);
+        while (speaker.play()) {}
+        std::printf("[PASS] test_aac (%d Hz: tone %d Hz, rms %.3f)\n", rate, crossings, rms);
+    }
+}
+
+// Calls: the decoder conceals lost packets, the sound neither stops nor moves.
+void test_opus_conceals() {
+    int err = 0;
+    OpusEncoder* enc = opus_encoder_create(48000, 1, OPUS_APPLICATION_VOIP, &err);
+    CHECK(enc && err == OPUS_OK);
+    AudioMixer mixer;
+    Speaker speaker{mixer};
+    const AudioFormat voice{AudioCodecKind::Opus, 48000, 1, 100, "telephony"};
+    std::vector<float> pcm(960);
+    uint8_t packet[1500];
+    for (int n = 0; n < 500; ++n) {
+        for (int i = 0; i < 960; ++i) pcm[static_cast<size_t>(i)] = 0.4f * static_cast<float>(std::sin(2 * M_PI * 300 * (n * 960 + i) / 48000.0));
+        const int len = opus_encode_float(enc, pcm.data(), 960, packet, sizeof(packet));
+        CHECK(len > 0);
+        if (n < 50 || n % 25 != 0) mixer.push_packet(100, voice, static_cast<uint16_t>(n), packet, static_cast<size_t>(len));
+        speaker.tick();
+    }
+    opus_encoder_destroy(enc);
+    const auto r = mixer.report();
+    CHECK(r.concealed == 18 && r.missing == 0 && r.interruptions == 0);
+    double quietest = 1;
+    for (size_t i = 48000; i + 480 < speaker.left.size(); i += 480) {
+        double sum = 0;
+        for (size_t k = i; k < i + 480; ++k) sum += static_cast<double>(speaker.left[k]) * speaker.left[k];
+        quietest = std::min(quietest, std::sqrt(sum / 480) / 32768.0);
+    }
+    CHECK(quietest > 0.15);
+    std::printf("[PASS] test_opus_conceals (quietest 10 ms: %.3f)\n", quietest);
+}
+
+// The network between the phone and AudioStream: the first socket is for the sound, the second for control.
+struct Net : INetStack {
+    struct Udp : IUdpSocket {
+        Udp(RecvCb cb, Net& n, bool d) : recv(std::move(cb)), net(n), is_data(d) {}
+        bool send_to_now(const Ip6Endpoint& to, const uint8_t* p, size_t n) override {
+            net.sent.push_back({Bytes(p, p + n), is_data, to.port});
+            return true;
+        }
+        uint16_t local_port() const override { return 50100; }
+        void close_now() override {}
+        RecvCb recv;
+        Net& net;
+        bool is_data;
+    };
+    struct Sent { Bytes data; bool from_data; uint16_t port; };
+    std::vector<std::shared_ptr<Udp>> socks;
+    std::vector<Sent> sent;
+    void post(std::function<void()> fn) override { fn(); }
+    std::shared_ptr<ITcpServer> listen_tcp(uint16_t, ITcpServer::AcceptCb) override { return nullptr; }
+    std::string local_address() const override { return {}; }
+    std::shared_ptr<IUdpSocket> bind_udp(uint16_t, IUdpSocket::RecvCb cb) override {
+        socks.push_back(std::make_shared<Udp>(std::move(cb), *this, socks.empty()));
+        return socks.back();
+    }
+    void arrive(size_t sock, const Bytes& b) { socks[sock]->recv(Ip6Endpoint{}, b.data(), b.size()); }
+};
+
+const Bytes kKey(32, 7);
+
+Bytes rtp(uint16_t seq, const Bytes& payload) {
+    Bytes packet(12, 0);
+    packet[0] = 0x80;
+    packet[1] = 96;
+    write_u16_be(packet.data() + 2, seq);
+    const Bytes nonce = hap_nonce_u64(seq);
+    append_bytes(packet, chacha_seal(kKey, nonce, payload.data(), payload.size(), packet.data() + 4, 8));
+    append_bytes(packet, nonce.data() + 4, 8);
+    return packet;
+}
+
+Bytes answer(const Bytes& packet) {
+    Bytes a{0x80, 0xd6, 0, 1};
+    append_bytes(a, packet);
+    return a;
+}
+
+void test_stream_asks_again() {
+    Net net;
+    AudioStream stream(net, kKey, lpcm(102, "media", 2));
+    std::vector<int> got;
+    Ip6Endpoint phone;
+    phone.port = 61234;
+    stream.open(nullptr, [&](const uint8_t* p, size_t n, uint16_t seq) {
+        CHECK(n == 1 && p[0] == static_cast<uint8_t>(seq));
+        got.push_back(seq);
+    }, phone);
+    const auto packet = [](uint16_t seq) { return rtp(seq, Bytes{static_cast<uint8_t>(seq)}); };
+    net.arrive(0, packet(65534));
+    net.arrive(0, packet(2)); // 65535, 0 and 1 lost
+    CHECK(net.sent.size() == 1 && net.sent[0].port == 61234 && !net.sent[0].from_data);
+    CHECK((net.sent[0].data == Bytes{0x80, 0xd5, 0, 1, 0xff, 0xff, 0, 3}));
+    net.arrive(1, answer(packet(0)));
+    net.arrive(0, answer(packet(1))); // on the audio port
+    Bytes damaged = packet(3);
+    damaged[13] ^= 1;
+    net.arrive(0, damaged);           // as good as lost
+    net.arrive(0, packet(4));
+    CHECK(net.sent.size() == 2 && (net.sent[1].data == Bytes{0x80, 0xd5, 0, 1, 0, 3, 0, 1}));
+    net.arrive(1, Bytes{0x80, 0xd6, 0, 1, 0, 0, 0, 0}); // the phone has it no more
+    net.arrive(1, Bytes{0x80, 0xd4, 0, 1, 0, 0, 0, 0});
+    net.arrive(1, Bytes{});
+    CHECK((got == std::vector<int>{65534, 2, 0, 1, 4}));
+    stream.poll_timers(now_ms() + 200); // 65535 and 3 again
+    CHECK(net.sent.size() == 4);
+    stream.close();
+
+    Net calls; // the phone names no port there
+    AudioStream call(calls, kKey, lpcm(100, "telephony"));
+    call.open(nullptr, [](const uint8_t*, size_t, uint16_t) {});
+    calls.arrive(0, packet(1));
+    calls.arrive(0, packet(5));
+    call.poll_timers(now_ms() + 200);
+    CHECK(calls.sent.empty());
+    std::printf("[PASS] test_stream_asks_again\n");
+}
+
+void test_resend_requests() {
+    std::vector<std::pair<int, int>> asked;
+    ResendRequests r([&](const uint8_t* p, size_t) {
+        asked.push_back({read_u16_be(p + 4), read_u16_be(p + 6)});
+        return true;
+    });
+    r.missing(10, 5, 1000);
+    r.arrived(12, 1040);
+    r.arrived(12, 1050); // twice
+    r.arrived(500, 1050);
+    r.tick(1100);
+    CHECK((asked == std::vector<std::pair<int, int>>{{10, 5}}));
+    r.tick(1150); // neighbours together
+    CHECK((asked == std::vector<std::pair<int, int>>{{10, 5}, {10, 2}, {13, 2}}));
+    for (uint64_t t = 1155; t < 3000; t += 5) r.tick(t);
+    const auto& s = r.stats();
+    CHECK(s.lost == 5 && s.came_back == 1 && s.slowest_ms == 40 && s.gave_up == 4 && s.requests == 1 + 4 * 2);
+    r.missing(1000, 300, 3000); // the phone was away for long
+    CHECK(s.not_asked == 300 && s.requests == 9);
+    std::printf("[PASS] test_resend_requests\n");
+}
+
+// The whole way, with the packets arriving as in the car: received, asked for again, played. No interruption.
+AudioMixer::Report drive(const PhoneAudio& phone, const AudioFormat& fmt, bool answers, uint32_t seed, double* most = nullptr) {
+    Net net;
+    AudioMixer mixer;
+    AudioStream stream(net, kKey, fmt);
+    Ip6Endpoint port;
+    port.port = answers ? 61234 : 0;
+    stream.open([&](uint32_t) { mixer.stream_started(fmt.stream_type, fmt); },
+                [&](const uint8_t* p, size_t n, uint16_t seq) { mixer.push_packet(fmt.stream_type, fmt, seq, p, n); }, port);
+    const Bytes sound = samples(static_cast<size_t>(phone.packet_ms * 48 + 0.5), 1000);
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<> takes(3, 134);
+    std::multimap<double, std::pair<bool, size_t>> events; // when: an answer?, which packet
+    for (size_t i = 0; i < phone.packets.size(); ++i) {
+        if (phone.packets[i].arrives >= 0) events.emplace(phone.packets[i].arrives, std::make_pair(false, i));
+    }
+    constexpr size_t kFirst = 65000;
+    size_t newest = 0;
+    Speaker speaker{mixer};
+    double longest = 0;
+    for (double t = 0; t < phone.packets.back().sent; t += 20) {
+        while (!events.empty() && events.begin()->first <= t) {
+            const auto [when, what] = *events.begin();
+            events.erase(events.begin());
+            const Bytes packet = rtp(static_cast<uint16_t>(kFirst + what.second), sound);
+            newest = std::max(newest, what.second);
+            net.arrive(what.first ? 1 : 0, what.first ? answer(packet) : packet);
+            for (const auto& s : net.sent) {
+                const uint16_t first = read_u16_be(s.data.data() + 4), count = read_u16_be(s.data.data() + 6);
+                const size_t from = newest - static_cast<uint16_t>(kFirst + newest - first);
+                for (size_t k = 0; k < count; ++k) events.emplace(when + takes(rng), std::make_pair(true, from + k));
+            }
+            net.sent.clear();
+        }
+        speaker.tick();
+        if (t > 60000) longest = std::max(longest, static_cast<double>(mixer.max_buffered_frames()) / 48.0);
+        speaker.left.clear();
+        speaker.right.clear();
+    }
+    if (most) *most = longest;
+    return mixer.report();
+}
+
+void test_as_in_the_car() {
+    double waits = 0;
+    int lost = 0;
+    for (uint32_t seed = 1; seed <= 6; ++seed) {
+        const auto music = PhoneAudio::wifi_music(300, 1024 / 48.0, 1.0001, seed);
+        const auto r = drive(music, lpcm(102, "media"), true, seed);
+        CHECK(music.lost > 30 && music.longest_wait > 700);
+        CHECK(r.interruptions == 0 && r.missing == 0 && r.late == 0 && r.skipped == 0);
+        waits = std::max(waits, music.longest_wait);
+        lost += music.lost;
+        const auto cable = drive(PhoneAudio::even(120, 352 / 48.0, 0.9999, 208, seed), lpcm(100, "media"), false, seed);
+        CHECK(cable.interruptions == 0 && cable.skipped == 0);
+        const auto call = drive(PhoneAudio::even(120, 20, 1.0001, 86, seed), lpcm(100, "telephony"), false, seed);
+        CHECK(call.interruptions == 0 && call.skipped == 0);
+    }
+    // The test must be able to fail: without asking again every loss is heard.
+    const auto silent = drive(PhoneAudio::wifi_music(300, 1024 / 48.0, 1.0001, 1), lpcm(102, "media"), false, 1);
+    CHECK(silent.interruptions > 10 && silent.missing > 30);
+    std::printf("[PASS] test_as_in_the_car (%d packets lost, waits up to %.0f ms: no interruption)\n", lost, waits);
+}
+
+// Clocks that differ by 0.02 %, half an hour long: 0.36 s too much or too little in the end if nobody cared.
+void test_clocks_differ() {
+    for (const double clock : {0.9998, 1.0002}) {
+        double most = 0;
+        const auto r = drive(PhoneAudio::even(1800, 20, clock, 60, 5), lpcm(100, "telephony"), false, 5, &most);
+        CHECK(r.interruptions == 0 && r.skipped == 0 && most < 200);
+    }
+    std::printf("[PASS] test_clocks_differ\n");
+}
+
+// The phone is out of reach for 1.5 s, everything in between is lost: what it still has comes back.
+void test_out_of_reach() {
+    auto phone = PhoneAudio::wifi_music(60, 1024 / 48.0, 1, 3);
+    for (auto& p : phone.packets) if (p.sent > 40000 && p.sent < 41500) p.arrives = -1;
+    const auto r = drive(phone, lpcm(102, "media"), true, 3);
+    CHECK(r.interruptions == 1 && r.interrupted_ms > 300 && r.interrupted_ms < 1100 && r.missing < 10);
+    std::printf("[PASS] test_out_of_reach (interrupted for %.0f ms, %d packets silent)\n", r.interrupted_ms, static_cast<int>(r.missing));
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    const std::string only = argc > 1 ? argv[1] : "";
+    if (only.empty() || only == "short") {
+        test_navigation_lowers_music();
+        test_places_in_the_queue();
+        test_empty_queue();
+        test_stream_ends();
+        test_numbers_jump();
+        test_clean_highs();
+        test_aac();
+        test_opus_conceals();
+        test_stream_asks_again();
+        test_resend_requests();
+        test_out_of_reach();
+    }
+    if (only.empty() || only == "car") test_as_in_the_car();
+    if (only.empty() || only == "clocks") test_clocks_differ();
+    std::printf("ALL AUDIO TESTS PASSED!\n");
+    return 0;
+}

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.18)
 project(tesla_carplay VERSION 0.9.4 LANGUAGES C CXX)
-set(CARPLAY_VERSION_SUFFIX "-rc.2-resend-trial-2") # "" for a release; the tag is v<version><suffix>
+set(CARPLAY_VERSION_SUFFIX "-rc.2-audio-queue-1") # "" for a release; the tag is v<version><suffix>
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
@@ -224,6 +224,12 @@ add_executable(test_protocol
 target_link_libraries(test_protocol PRIVATE carplay_core)
 target_compile_options(test_protocol PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 
+add_executable(test_audio
+    tests/test_audio.cpp
+)
+target_link_libraries(test_audio PRIVATE carplay_core)
+target_compile_options(test_audio PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+
 add_executable(test_ui
     tests/test_ui.cpp
 )
@@ -258,4 +264,7 @@ add_dependencies(test_links fake_bsa)
 enable_testing()
 foreach(t protocol ui media wireless links)
     add_test(NAME ${t} COMMAND test_${t})
+endforeach()
+foreach(t short car clocks) # apart, as some take half a minute
+    add_test(NAME audio_${t} COMMAND test_audio ${t})
 endforeach()

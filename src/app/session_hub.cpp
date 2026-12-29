@@ -72,9 +72,9 @@ AirPlayCallbacks SessionHub::callbacks_for(LinkKind link) {
         audio_.insert(type);
         if (app_.on_audio_started) app_.on_audio_started(type, fmt);
     };
-    c.on_audio_payload = [this, link](int type, const AudioFormat& fmt, const uint8_t* data, size_t len, int lost) {
+    c.on_audio_payload = [this, link](int type, const AudioFormat& fmt, const uint8_t* data, size_t len, uint16_t seq) {
         std::lock_guard<std::mutex> lk(app_mu_);
-        if (owns_locked(link) && app_.on_audio_payload) app_.on_audio_payload(type, fmt, data, len, lost);
+        if (owns_locked(link) && app_.on_audio_payload) app_.on_audio_payload(type, fmt, data, len, seq);
     };
     c.on_audio_stopped = [this, link](int type) {
         std::lock_guard<std::mutex> lk(app_mu_);

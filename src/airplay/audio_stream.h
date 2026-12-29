@@ -19,7 +19,6 @@ struct AudioFormat {
     int channels = 2;
     int stream_type = 100; // 100=MainAudio, 101=AltAudio, 102=MainHighAudio
     std::string audio_type = "media";
-    int latency_ms = 0; // how late the phone expects it to be heard; 0 = not said
 
     static AudioFormat from_bits(uint64_t bits, int stream_type, const std::string& audio_type);
 };
@@ -40,8 +39,8 @@ struct MicUplinkConfig {
 class AudioStream {
 public:
     using StartedCb = std::function<void(uint32_t first_sample)>;
-    // `lost`: packets missing right before this one
-    using PayloadCb = std::function<void(const uint8_t* payload, size_t len, uint32_t rtp_ts, int lost)>;
+    // In the order they arrive: one that was lost and asked for again comes after its successors.
+    using PayloadCb = std::function<void(const uint8_t* payload, size_t len, uint16_t seq)>;
 
     AudioStream(INetStack& stack, Bytes key32, AudioFormat fmt);
     ~AudioStream();
@@ -50,11 +49,13 @@ public:
     // `phone_control`: where the phone takes requests for lost packets; port 0 = it named none
     std::pair<uint16_t, uint16_t> open(StartedCb on_started, PayloadCb on_payload, const Ip6Endpoint& phone_control = {});
     void close();
+    void poll_timers(uint64_t now); // lost packets are asked for again
 
     const AudioFormat& format() const { return fmt_; }
 
 private:
-    void on_data_udp(const Ip6Endpoint& from, const uint8_t* data, size_t len);
+    void on_udp(const uint8_t* data, size_t len);
+    void on_rtp(const uint8_t* rtp, size_t len);
 
     INetStack& stack_;
     Bytes key_;
@@ -67,12 +68,7 @@ private:
     bool started_ = false;
     uint64_t rx_ok_ = 0;
     uint64_t rx_err_ = 0;
-    uint64_t rx_lost_ = 0; // gaps in the sequence numbers
     uint16_t next_seq_ = 0;
-    int missing_ = 0;      // lost or damaged since the last good packet
-    int late_ = 0;         // in a row, behind next_seq_
-    uint64_t logged_lost_ = 0;
-    uint64_t last_lost_log_ms_ = 0;
     uint64_t last_rx_ms_ = 0, longest_wait_ms_ = 0, long_waits_ = 0; // between two packets
 };
 
