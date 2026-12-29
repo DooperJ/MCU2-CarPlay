@@ -548,6 +548,11 @@ RtspResponse AirPlayServer::handle_setup(const RtspRequest& req) {
                     meta.latency_ms = lat_ms;
                     audio_meta_[stype] = meta;
 
+                    Ip6Endpoint phone_control;
+                    if (const PlistValue* port = entry.get("controlPort"); port && ctrl_conn_) {
+                        phone_control = ctrl_conn_->remote_endpoint();
+                        phone_control.port = static_cast<uint16_t>(port->as_int());
+                    }
                     auto as = std::make_unique<AudioStream>(stack_, key, fmt);
                     auto [dport, cport] = as->open(
                         [this, stype, fmt](uint32_t first_sample) {
@@ -562,7 +567,8 @@ RtspResponse AirPlayServer::handle_setup(const RtspRequest& req) {
                         [this, stype, fmt](const uint8_t* payload, size_t len, uint32_t, int lost) {
                             last_rx_ms_ = now_ms();
                             if (cbs_.on_audio_payload) cbs_.on_audio_payload(stype, fmt, payload, len, lost);
-                        });
+                        },
+                        phone_control);
                     if (dport > 0 && cport > 0) {
                         audio_streams_[stype] = std::move(as);
                         LOGI(kTag, "SETUP Audio type=%d (%s) codec=%d %dHz/%dch data=%u ctrl=%u mic=%d latency=%dms",

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "airplay/resend_requests.h"
 #include "common/bytes.h"
 #include "net/net_stack.h"
 
@@ -46,7 +47,8 @@ public:
     ~AudioStream();
 
     // Must be called on the I/O thread; returns (data_port, control_port)
-    std::pair<uint16_t, uint16_t> open(StartedCb on_started, PayloadCb on_payload);
+    // `phone_control`: where the phone takes requests for lost packets; port 0 = it named none
+    std::pair<uint16_t, uint16_t> open(StartedCb on_started, PayloadCb on_payload, const Ip6Endpoint& phone_control = {});
     void close();
 
     const AudioFormat& format() const { return fmt_; }
@@ -59,6 +61,7 @@ private:
     AudioFormat fmt_;
     std::shared_ptr<IUdpSocket> data_sock_;
     std::shared_ptr<IUdpSocket> ctrl_sock_;
+    std::unique_ptr<ResendRequests> resend_;
     StartedCb on_started_;
     PayloadCb on_payload_;
     bool started_ = false;

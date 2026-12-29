@@ -60,7 +60,8 @@ AudioStream::~AudioStream() {
     close();
 }
 
-std::pair<uint16_t, uint16_t> AudioStream::open(StartedCb on_started, PayloadCb on_payload) {
+std::pair<uint16_t, uint16_t> AudioStream::open(StartedCb on_started, PayloadCb on_payload,
+                                                 const Ip6Endpoint& phone_control) {
     close();
     on_started_ = std::move(on_started);
     on_payload_ = std::move(on_payload);
@@ -79,17 +80,19 @@ std::pair<uint16_t, uint16_t> AudioStream::open(StartedCb on_started, PayloadCb 
     data_sock_ = stack_.bind_udp(0, [this](const Ip6Endpoint& from, const uint8_t* data, size_t len) {
         on_data_udp(from, data, len);
     });
-    ctrl_sock_ = stack_.bind_udp(0, [this, seen = 0](const Ip6Endpoint&, const uint8_t* data, size_t len) mutable {
-        // Not used. Which ones the phone sends decides whether it could repeat lost packets.
-        if (len >= 2 && seen < 3) {
-            ++seen;
-            LOGI(kTag, "audio type=%d control packet: type %d, %zu bytes", fmt_.stream_type, data[1] & 0x7f, len);
-        }
+    ctrl_sock_ = stack_.bind_udp(0, [this](const Ip6Endpoint& from, const uint8_t* data, size_t len) {
+        if (resend_) resend_->on_control(from.port, data, len, now_ms());
     });
     if (!data_sock_ || !ctrl_sock_) {
         close();
         return {0, 0};
     }
+    resend_ = std::make_unique<ResendRequests>(
+        fmt_.stream_type, phone_control.port, key_,
+        [this, phone_control](const uint8_t* data, size_t len, bool from_data) {
+            const auto& sock = from_data ? data_sock_ : ctrl_sock_;
+            return sock && sock->send_to_now(phone_control, data, len);
+        });
     return {data_sock_->local_port(), ctrl_sock_->local_port()};
 }
 
@@ -100,12 +103,18 @@ void AudioStream::close() {
              static_cast<unsigned long long>(rx_ok_), static_cast<unsigned long long>(rx_lost_),
              static_cast<unsigned long long>(rx_err_), static_cast<unsigned long long>(longest_wait_ms_),
              static_cast<unsigned long long>(long_waits_));
+        if (resend_) resend_->finish();
     }
+    resend_.reset();
     if (data_sock_) { data_sock_->close_now(); data_sock_.reset(); }
     if (ctrl_sock_) { ctrl_sock_->close_now(); ctrl_sock_.reset(); }
 }
 
-void AudioStream::on_data_udp(const Ip6Endpoint&, const uint8_t* wire, size_t len) {
+void AudioStream::on_data_udp(const Ip6Endpoint& from, const uint8_t* wire, size_t len) {
+    if (resend_ && ResendRequests::is_answer(wire, len)) { // to a request sent from this port
+        resend_->on_control(from.port, wire, len, now_ms());
+        return;
+    }
     if (len < kRtpHdrLen + kTagLen + kNonceLen) return;
     size_t sealed_len = len - kRtpHdrLen - kNonceLen;
     const uint8_t* aad = wire + 4; // timestamp + SSRC (8 bytes)
@@ -117,11 +126,13 @@ void AudioStream::on_data_udp(const Ip6Endpoint&, const uint8_t* wire, size_t le
     if (rx_ok_ == 0) {
         next_seq_ = static_cast<uint16_t>(seq + 1);
     } else if (gap < 0x8000) {
+        if (gap > 0 && resend_) resend_->on_missing(next_seq_, gap, now_ms());
         rx_lost_ += gap;
         missing_ += gap;
         late_ = 0;
         next_seq_ = static_cast<uint16_t>(seq + 1);
     } else if (++late_ <= kMaxLatePackets) {
+        if (resend_) resend_->on_late(seq, now_ms());
         return; // a duplicate, or its place has been filled already
     } else {
         late_ = 0;
@@ -143,6 +154,7 @@ void AudioStream::on_data_udp(const Ip6Endpoint&, const uint8_t* wire, size_t le
         if (now - last_rx_ms_ > kLongWaitMs) ++long_waits_;
     }
     last_rx_ms_ = now;
+    if (resend_) resend_->on_packet(seq, now);
     if (++rx_ok_ <= 2) {
         LOGI(kTag, "audio type=%d (%s) pkt=%llu payload=%zuB rate=%d ch=%d",
              fmt_.stream_type, fmt_.audio_type.c_str(),

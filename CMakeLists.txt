@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.18)
 project(tesla_carplay VERSION 0.9.4 LANGUAGES C CXX)
-set(CARPLAY_VERSION_SUFFIX "-rc.2") # "" for a release; the tag is v<version><suffix>
+set(CARPLAY_VERSION_SUFFIX "-rc.2-resend-trial-2") # "" for a release; the tag is v<version><suffix>
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
@@ -100,6 +100,7 @@ add_library(carplay_core STATIC
     src/airplay/ntp_clock.cpp
     src/airplay/screen_stream.cpp
     src/airplay/audio_stream.cpp
+    src/airplay/resend_requests.cpp
     src/airplay/iap_tunnel.cpp
     src/airplay/airplay_session.cpp
     src/app/session_hub.cpp

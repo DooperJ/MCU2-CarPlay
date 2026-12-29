@@ -846,6 +846,144 @@ void test_audio_stream_gaps() {
     std::printf("[PASS] test_audio_stream_gaps\n");
 }
 
+// The phone's side of asking again: what the trial says about it, and that the sound stays the same.
+void test_audio_resend_trial() {
+    struct Sent { Bytes data; bool from_data; uint16_t port; };
+    struct Udp : IUdpSocket {
+        Udp(RecvCb cb, std::vector<Sent>& s, bool d) : recv(std::move(cb)), sent(s), is_data(d) {}
+        bool send_to_now(const Ip6Endpoint& to, const uint8_t* p, size_t n) override {
+            sent.push_back({Bytes(p, p + n), is_data, to.port});
+            return true;
+        }
+        uint16_t local_port() const override { return 50100; }
+        void close_now() override {}
+        RecvCb recv;
+        std::vector<Sent>& sent;
+        bool is_data;
+    };
+    struct Net : INetStack {
+        std::vector<std::shared_ptr<Udp>> socks;
+        std::vector<Sent> sent;
+        void post(std::function<void()> fn) override { fn(); }
+        std::shared_ptr<ITcpServer> listen_tcp(uint16_t, ITcpServer::AcceptCb) override { return nullptr; }
+        std::string local_address() const override { return {}; }
+        std::shared_ptr<IUdpSocket> bind_udp(uint16_t, IUdpSocket::RecvCb cb) override {
+            socks.push_back(std::make_shared<Udp>(std::move(cb), sent, socks.empty()));
+            return socks.back();
+        }
+    };
+    const Bytes key(32, 7);
+    const auto rtp = [&](uint16_t seq) {
+        Bytes packet(12, 0);
+        packet[0] = 0x80;
+        packet[1] = 96;
+        write_u16_be(packet.data() + 2, seq);
+        const Bytes nonce = hap_nonce_u64(seq);
+        const uint8_t payload = static_cast<uint8_t>(seq);
+        append_bytes(packet, chacha_seal(key, nonce, &payload, 1, packet.data() + 4, 8));
+        append_bytes(packet, nonce.data() + 4, 8);
+        return packet;
+    };
+    const auto answer = [&](uint16_t seq) {
+        Bytes a{0x80, 0xd6, 0, 1};
+        append_bytes(a, rtp(seq));
+        return a;
+    };
+
+    { // through the stream: requests go to the phone's port, answers are not played
+        Net net;
+        AudioStream stream(net, key, AudioFormat{AudioCodecKind::Lpcm, 48000, 2, 102, "media"});
+        std::vector<std::pair<int, int>> got;
+        Ip6Endpoint phone;
+        phone.port = 61234;
+        stream.open(nullptr, [&](const uint8_t* p, size_t, uint32_t, int lost) { got.push_back({p[0], lost}); }, phone);
+        const auto arrive = [&](size_t sock, const Bytes& b) { net.socks[sock]->recv(phone, b.data(), b.size()); };
+        arrive(0, rtp(65534));
+        arrive(0, rtp(2)); // 65535, 0 and 1 lost
+        CHECK(net.sent.size() == 1 && net.sent[0].port == 61234 && !net.sent[0].from_data);
+        CHECK((net.sent[0].data == Bytes{0x80, 0xd5, 0, 1, 0xff, 0xff, 0, 3}));
+        arrive(1, answer(0));
+        arrive(0, answer(1)); // on the audio port
+        arrive(0, rtp(3));
+        CHECK((got == std::vector<std::pair<int, int>>{{254, 0}, {2, 3}, {3, 0}}));
+    }
+
+    std::vector<Sent> sent;
+    const auto make = [&](uint16_t port) {
+        sent.clear();
+        return ResendRequests(102, port, key, [&](const uint8_t* p, size_t n, bool d) {
+            sent.push_back({Bytes(p, p + n), d, 0});
+            return true;
+        });
+    };
+    uint64_t now = 1000;
+    uint16_t seq = 65500; // over the end of the numbers
+    const auto play = [&](ResendRequests& r, int packets) {
+        for (int i = 0; i < packets; ++i, now += 21) r.on_packet(seq++, now);
+    };
+    const auto control = [&](ResendRequests& r, const Bytes& b) { r.on_control(61234, b.data(), b.size(), now); };
+    const auto asked = [&] { return read_u16_be(sent.back().data.data() + 4); };
+
+    { // answers the first test: no more of them; then really lost packets
+        auto r = make(61234);
+        play(r, 49);
+        CHECK(sent.empty());
+        play(r, 1);
+        CHECK(sent.size() == 1 && asked() == static_cast<uint16_t>(seq - 11));
+        now += 30;
+        control(r, answer(asked()));
+        CHECK(r.stats().tests_answered == 1);
+        play(r, 200);
+        CHECK(sent.size() == 1);
+        const uint16_t lost = seq;
+        r.on_missing(lost, 2, now);
+        seq = static_cast<uint16_t>(seq + 2);
+        CHECK(sent.size() == 2 && sent[1].data[7] == 2);
+        now += 40;
+        control(r, answer(lost));
+        control(r, answer(lost)); // twice
+        play(r, 60); // the other one never comes: asked for three times in all
+        CHECK(sent.size() == 4 && asked() == static_cast<uint16_t>(lost + 1));
+        const auto& s = r.stats();
+        CHECK(s.lost == 2 && s.recovered == 1 && s.given_up == 1 && s.unexpected == 1 && s.delay_max == 51); // the test took 51
+        r.on_missing(seq, 1, now); // comes by itself, or on the audio port
+        r.on_late(seq, now + 5);
+        CHECK(s.late_by_itself == 1);
+        r.on_missing(static_cast<uint16_t>(seq + 1), 500, now); // the phone was away
+        CHECK(s.not_asked == 500 && sent.size() == 5);
+        r.finish();
+    }
+    { // never answers, but does send other things
+        auto r = make(61234);
+        play(r, 500);
+        CHECK(sent.size() == 4 && r.stats().tests == 4 && r.stats().tests_answered == 0);
+        control(r, Bytes{0x80, 0xd4, 0, 1, 0, 0, 0, 0});
+        control(r, Bytes{0x80, 0xd6, 0, 1, 0, 0, 0, 0});
+        Bytes bad = answer(static_cast<uint16_t>(seq - 1));
+        bad[17] ^= 1;
+        control(r, bad);
+        control(r, Bytes{});
+        CHECK(r.stats().refused == 1 && r.stats().unreadable == 1 && r.stats().tests_answered == 0);
+        r.finish();
+    }
+    { // only knows the third way: used from then on
+        auto r = make(61234);
+        for (int i = 0; i < 400 && sent.size() < 3; ++i) play(r, 1);
+        CHECK(sent.size() == 3 && sent[2].data[1] == 0x55);
+        control(r, answer(asked()));
+        r.on_missing(seq, 1, now);
+        CHECK(sent.size() == 4 && sent[3].data[1] == 0x55);
+    }
+    { // calls: no control port
+        auto r = make(0);
+        play(r, 500);
+        r.on_missing(seq, 1, now);
+        CHECK(sent.empty() && r.stats().not_asked == 1);
+        r.finish();
+    }
+    std::printf("[PASS] test_audio_resend_trial\n");
+}
+
 void test_lwip_ipv6_stack() {
     LwipStack stack;
     int tx_frames = 0;
@@ -892,6 +1030,7 @@ int main() {
     test_audio_mixer_call_during_scan();
     test_audio_mixer_stop_fades();
     test_audio_stream_gaps();
+    test_audio_resend_trial();
     test_rtsp_and_hid();
     test_lwip_ipv6_stack();
     std::printf("ALL PROTOCOL UNIT TESTS PASSED!\n");
