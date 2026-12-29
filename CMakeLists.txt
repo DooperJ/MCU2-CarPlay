@@ -108,6 +108,7 @@ add_library(carplay_core STATIC
     src/config/settings.cpp
     src/config/phone_book.cpp
     src/tesla/car_location.cpp
+    src/tesla/gps_feed.cpp
     src/tesla/cover_store.cpp
     src/tesla/factory_bluetooth.cpp
     src/tesla/media_card.cpp

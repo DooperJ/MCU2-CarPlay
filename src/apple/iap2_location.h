@@ -20,8 +20,9 @@ struct CarMotion {
         double altitude_m = NAN, hdop = NAN;
         double speed_mps = NAN, course_deg = NAN; // by satellite; course over true north
         int satellites = 0;
+        bool estimated = false; // from wheels and gyroscope, without satellites
     };
-    std::optional<Fix> fix; // none in a tunnel or a car park
+    std::optional<Fix> fix;
     double wheel_speed_mps = NAN;
     char gear = 0; // P R N D
     uint64_t at_ms = 0; // when it was read, now_ms()

@@ -14,6 +14,7 @@
 #include "common/tlv8.h"
 #include "net/lwip_stack.h"
 #include "tesla/car_location.h"
+#include "tesla/gps_feed.h"
 
 extern "C" {
 #include "usb/ncm_codec.h"
@@ -282,30 +283,52 @@ void test_location_reporter() {
 }
 
 void test_car_location() {
-    const auto car = [](const char* stamp, const char* again, const char* valid) {
-        return std::string("LOC_geoTimestamp=") + stamp + "\nLOC_geoValidFix=" + valid +
-               "\nLOC_geoLat=31.234567\nLOC_geoLon=121.456789\nagain=" + again +
-               "\nVAPI_vehicleSpeed=60\nVAPI_shiftState=\"D\"\nLOC_geoSpd=26.8\nLOC_geoHdg=90.5\n"
-               "LOC_geoUsingTrueHeading=true\nLOC_geoElv=<invalid>\nLOC_geoHDOP=0.8\nLOC_geoSatellitesInUse=11\n";
-    };
-    CarLocationParser p;
-    // The first one may be left over from before the car went into the garage.
-    CarMotion m = p.parse(car("1798477445", "1798477445", "true"), 1000);
+    CarMotion m = parse_car_speed("VAPI_vehicleSpeed=60\nVAPI_shiftState=\"D\"\n", 1000);
     CHECK(!m.fix && m.gear == 'D' && std::fabs(m.wheel_speed_mps - 26.8224) < 1e-6 && m.at_ms == 1000);
-    m = p.parse(car("1798477446", "1798477446", "true"), 2000);
-    CHECK(m.fix && m.fix->utc_ms == 1798477446000 && m.fix->latitude == 31.234567 && m.fix->longitude == 121.456789);
-    CHECK(m.fix->course_deg == 90.5 && m.fix->satellites == 11 && std::isnan(m.fix->altitude_m));
-    CHECK(!p.parse(car("1798477447", "1798477448", "true"), 3000).fix);  // changed while it was read
-    CHECK(!p.parse(car("1798477448", "1798477448", "false"), 4000).fix); // no satellites
-    CHECK(p.parse(car("1798477449", "1798477449", "true"), 5000).fix);
-    CHECK(p.parse(car("1798477449", "1798477449", "true"), 7000).fix);
-    m = p.parse(car("1798477449", "1798477449", "true"), 9000); // stuck
-    CHECK(!m.fix && m.gear == 'D');
-    // Not the car, or its interface is still starting.
-    m = p.parse("", 10000);
-    CHECK(!m.fix && m.gear == 0 && std::isnan(m.wheel_speed_mps));
-    m = p.parse("VAPI_vehicleSpeed=<invalid>\nVAPI_shiftState=<invalid>\n", 11000);
+    // Not the car, or it is asleep.
+    m = parse_car_speed("", 2000);
     CHECK(m.gear == 0 && std::isnan(m.wheel_speed_mps));
+    m = parse_car_speed("VAPI_vehicleSpeed=\"<invalid>\"\nVAPI_shiftState=\"<invalid>\"\n", 3000);
+    CHECK(m.gear == 0 && std::isnan(m.wheel_speed_mps));
+
+    const auto line = [](const std::string& body) {
+        unsigned sum = 0;
+        for (const unsigned char c : body) sum ^= c;
+        char end[8];
+        std::snprintf(end, sizeof(end), "*%02X\r\n", sum);
+        return "$" + body + end;
+    };
+    const auto rmc = [&](const char* time, const char* status, const char* speed) {
+        return line(std::string("GNRMC,") + time + "," + status + ",3130.00000,N,12115.00000,W," + speed + ",90.50,281226,2.23,W,A");
+    };
+    const auto gga = [&](const char* time, const char* rest) {
+        return line(std::string("GNGGA,") + time + ",3130.00000,N,12115.00000,W," + rest + ",M,-29.7,M,,");
+    };
+    GpsSentences s;
+    CHECK(!s.feed(rmc("170405.00", "A", "19.44")) && !s.fix());
+    CHECK(!s.feed(line("GNVTG,,T,,M,0.000,N,0.000,K,E")) && !s.feed("$PTSLA_FASTGPS,1") && !s.feed("") && !s.feed("$*"));
+    CHECK(s.feed(gga("170405.00", "1,11,0.80,45.6")));
+    CHECK(s.fix() && s.fix()->utc_ms == 1798477445000 && s.fix()->latitude == 31.5 && s.fix()->longitude == -121.25);
+    CHECK(std::fabs(s.fix()->speed_mps - 10) < 0.01 && s.fix()->course_deg == 90.5 && s.fix()->satellites == 11);
+    CHECK(s.fix()->hdop == 0.8 && s.fix()->altitude_m == 45.6 && !s.fix()->estimated);
+    CHECK(!s.feed(gga("170405.00", "1,11,0.80,45.6"))); // the same again
+    CHECK(!s.feed(rmc("170406.00", "A", "0.000")) && !s.feed(gga("170407.00", "1,11,0.80,45.6"))); // of another second
+    // In the garage: position by wheels and gyroscope, as the car sends it.
+    CHECK(!s.feed(rmc("170408.00", "A", "0.000")) && s.feed(gga("170408.00", "6,00,99.99,457.4")));
+    CHECK(s.fix()->estimated && s.fix()->satellites == 0 && std::isnan(s.fix()->course_deg));
+    CHECK(nmea_gga(*s.fix()).rfind("$GPGGA,170408.00,3130.00000,N,12115.00000,W,6,,,457.4,M,,M,,*", 0) == 0);
+    CHECK(nmea_rmc(*s.fix()).rfind("$GPRMC,170408.00,A,3130.00000,N,12115.00000,W,0.00,,281226,,,E*", 0) == 0);
+    std::string damaged = rmc("170409.00", "V", "0.000");
+    damaged[10] ^= 1;
+    CHECK(!s.feed(damaged) && s.fix());
+    CHECK(!s.feed(rmc("170409.00", "V", "0.000")) && !s.fix()); // the car does not know
+    CHECK(!s.feed(gga("170409.00", "0,00,99.99,")) && !s.fix());
+
+    Bytes ip(28, 0);
+    ip[0] = 0x45, ip[25] = 8 + 4;
+    for (const char c : std::string("$GN,")) ip.push_back(static_cast<uint8_t>(c));
+    CHECK(gps_packet_text(ip.data(), ip.size()) == "$GN,");
+    for (size_t n = 0; n < ip.size(); ++n) CHECK(gps_packet_text(ip.data(), n).empty());
     std::printf("[PASS] test_car_location\n");
 }
 

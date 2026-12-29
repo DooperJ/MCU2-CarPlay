@@ -2,9 +2,11 @@
 #include "common/exec.h"
 #include "common/log.h"
 #include "tesla/data_value.h"
+#include "tesla/gps_feed.h"
 
-#include <chrono>
+#include <algorithm>
 #include <cstdlib>
+#include <poll.h>
 #include <unistd.h>
 
 namespace carplay {
@@ -21,19 +23,13 @@ double number(const std::string& raw, const char* name) {
     return end == v.c_str() ? NAN : d;
 }
 
-// The time stamp is read again after the position: if it moved, the two halves of the position may
-// belong to different fixes. One time limit for all, to start as few processes as possible.
 std::string read_car() {
-    return run_output(
-        "timeout 3 sh -c 'r() { for v; do echo \"$v=$(/usr/local/bin/lv $v)\"; done; }; "
-        "r LOC_geoTimestamp LOC_geoValidFix LOC_geoLat LOC_geoLon; "
-        "echo \"again=$(/usr/local/bin/lv LOC_geoTimestamp)\"; "
-        "r VAPI_vehicleSpeed VAPI_shiftState LOC_geoSpd LOC_geoHdg LOC_geoUsingTrueHeading LOC_geoElv LOC_geoHDOP "
-        "LOC_geoSatellitesInUse' 2>/dev/null");
+    return run_output("timeout 3 sh -c 'for v in VAPI_vehicleSpeed VAPI_shiftState; do "
+                      "echo \"$v=$(/usr/local/bin/lv $v)\"; done' 2>/dev/null");
 }
 } // namespace
 
-CarMotion CarLocationParser::parse(const std::string& raw, uint64_t now) {
+CarMotion parse_car_speed(const std::string& raw, uint64_t now) {
     CarMotion m;
     m.at_ms = now;
     const std::string gear = data_value(raw, "VAPI_shiftState");
@@ -41,30 +37,6 @@ CarMotion CarLocationParser::parse(const std::string& raw, uint64_t now) {
     // Miles per hour whatever the display shows.
     const double mph = std::fabs(number(raw, "VAPI_vehicleSpeed"));
     if (mph <= 250) m.wheel_speed_mps = mph * kMphToMps;
-
-    // The car's clock may be wrong, so a fix counts as current because its time stamp moves on.
-    const double stamp = number(raw, "LOC_geoTimestamp");
-    if (!(stamp > 1.7e9 && stamp < 4.2e9)) return m;
-    if (stamp != stamp_) {
-        stamp_since_ = stamp > stamp_ && stamp_ > 0 ? now : 0;
-        stamp_ = stamp;
-    }
-    if (stamp_since_ == 0 || now - stamp_since_ > kFreshMs) return m;
-    if (data_value(raw, "LOC_geoValidFix") != "true" || number(raw, "again") != stamp) return m;
-
-    CarMotion::Fix f;
-    f.utc_ms = static_cast<uint64_t>(stamp * 1000);
-    f.latitude = number(raw, "LOC_geoLat");
-    f.longitude = number(raw, "LOC_geoLon");
-    if (!(std::fabs(f.latitude) <= 90 && std::fabs(f.longitude) <= 180) || (f.latitude == 0 && f.longitude == 0)) return m;
-    f.altitude_m = number(raw, "LOC_geoElv");
-    f.hdop = number(raw, "LOC_geoHDOP");
-    const double satellites = number(raw, "LOC_geoSatellitesInUse");
-    if (satellites >= 1 && satellites < 100) f.satellites = static_cast<int>(satellites);
-    f.speed_mps = number(raw, "LOC_geoSpd");
-    // Standing still, the direction by satellite is noise.
-    if (f.speed_mps >= 0.5 && data_value(raw, "LOC_geoUsingTrueHeading") == "true") f.course_deg = number(raw, "LOC_geoHdg");
-    m.fix = f;
     return m;
 }
 
@@ -90,29 +62,49 @@ bool CarLocation::latest(CarMotion& out) {
     std::lock_guard<std::mutex> lk(mu_);
     if (now - asked_ms_ >= kWantedMs) cv_.notify_all();
     asked_ms_ = now;
-    if (last_.at_ms == 0 || now - last_.at_ms > kFreshMs) return false;
-    out = last_;
+    const bool speed = speed_.at_ms != 0 && now - speed_.at_ms <= kFreshMs;
+    const bool fix = fix_ && now - fix_at_ms_ <= kFreshMs;
+    if (!speed && !fix) return false;
+    out = speed ? speed_ : CarMotion{};
+    if (fix) out.fix = fix_;
     return true;
 }
 
 void CarLocation::run() {
-    CarLocationParser parser;
+    GpsFeed feed;
+    GpsSentences sentences;
     std::unique_lock<std::mutex> lk(mu_);
     while (!stop_) {
         const uint64_t begin = now_ms();
         if (asked_ms_ == 0 || begin - asked_ms_ >= kWantedMs) {
+            feed.close();
+            fix_.reset();
+            sentences = {};
             cv_.wait(lk, [&] { return stop_ || (asked_ms_ != 0 && now_ms() - asked_ms_ < kWantedMs); });
-            parser = {};
+            if (!stop_) {
+                lk.unlock();
+                feed.open(); // without it there is still the speed
+                lk.lock();
+            }
             continue;
         }
         lk.unlock();
-        const std::string raw = read_car();
-        const CarMotion m = parser.parse(raw, now_ms());
+        const CarMotion speed = parse_car_speed(read_car(), now_ms());
         lk.lock();
-        last_ = m;
-        cv_.wait_until(lk, std::chrono::steady_clock::now() +
-                               std::chrono::milliseconds(1000 - std::min<uint64_t>(900, now_ms() - begin)),
-                       [&] { return stop_; });
+        speed_ = speed;
+
+        // The position, as it comes in, until the next look at the speed.
+        for (uint64_t now = now_ms(); !stop_ && now < begin + 1000; now = now_ms()) {
+            lk.unlock();
+            // Short, so that stop() need not wait long.
+            pollfd p{feed.fd(), POLLIN, 0}; // poll() skips -1
+            ::poll(&p, 1, static_cast<int>(std::min<uint64_t>(200, begin + 1000 - now)));
+            bool heard = false;
+            for (std::string text; feed.receive(text);) heard = sentences.feed(text) || heard;
+            lk.lock();
+            if (heard) fix_at_ms_ = now_ms();
+            fix_ = sentences.fix();
+        }
     }
 }
 

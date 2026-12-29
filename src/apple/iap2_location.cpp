@@ -62,7 +62,7 @@ Iap2Builder iap2_location_component() {
 }
 
 std::string nmea_gga(const CarMotion::Fix& f) {
-    return sentence("GPGGA," + time_of_day(f) + "," + position(f) + ",1," +
+    return sentence("GPGGA," + time_of_day(f) + "," + position(f) + (f.estimated ? ",6," : ",1,") +
                     (f.satellites > 0 && f.satellites < 100 ? print("%02d", f.satellites) : "") + "," +
                     number("%.1f", f.hdop, 0.05, 99) + "," + number("%.1f", f.altitude_m, -1000, 20000) + ",M,,M,,");
 }
@@ -72,7 +72,7 @@ std::string nmea_rmc(const CarMotion::Fix& f) {
     const double course = f.course_deg >= 359.95 && f.course_deg <= 360 ? 0 : f.course_deg;
     return sentence("GPRMC," + time_of_day(f) + ",A," + position(f) + "," +
                     number("%.2f", f.speed_mps * 3600 / 1852, 0, 1000) + "," + number("%.1f", course, 0, 360) + "," +
-                    print("%02d%02d%02d", t.tm_mday, t.tm_mon + 1, t.tm_year % 100) + ",,,A");
+                    print("%02d%02d%02d", t.tm_mday, t.tm_mon + 1, t.tm_year % 100) + (f.estimated ? ",,,E" : ",,,A"));
 }
 
 std::string nmea_wheel_speed(const CarMotion& m) {
