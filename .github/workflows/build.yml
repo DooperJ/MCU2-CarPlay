@@ -12,7 +12,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config \
             libssl-dev libasound2-dev libopus-dev libavcodec-dev libavutil-dev libswresample-dev \
-            libva-dev libx11-dev libxext-dev libegl-dev libgles-dev libfreetype-dev fonts-noto-cjk
+            libva-dev libx11-dev libxext-dev libegl-dev libgles-dev libfreetype-dev fonts-noto-cjk \
+            meson ninja-build
+      - uses: actions/cache@v4
+        with:
+          path: build-deps/webrtc-apm
+          key: webrtc-apm-${{ hashFiles('third_party/build-webrtc-apm.sh') }}
+      - run: third_party/build-webrtc-apm.sh
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j"$(nproc)"
       - run: ctest --test-dir build --output-on-failure
       - run: ./deploy/package.sh

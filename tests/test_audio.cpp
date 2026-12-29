@@ -1,6 +1,7 @@
 #include "airplay/audio_stream.h"
 #include "airplay/hap_crypto.h"
 #include "audio/audio_mixer.h"
+#include "audio/echo_canceller.h"
 #include "phone_audio.h"
 
 extern "C" {
@@ -538,6 +539,84 @@ void test_clocks_differ() {
     std::printf("[PASS] test_clocks_differ\n");
 }
 
+// Something like speech: syllables of a voice with changing pitch and colour, and pauses.
+std::vector<float> talk(double seconds, double pitch, float level, uint32_t seed) {
+    std::mt19937 rng(seed);
+    const auto uniform = [&](double lo, double hi) { return std::uniform_real_distribution<>(lo, hi)(rng); };
+    std::vector<float> out(static_cast<size_t>(seconds * 48000));
+    double phase = 0;
+    for (size_t at = 0; at < out.size();) {
+        const auto length = static_cast<size_t>(uniform(0.12, 0.3) * 48000);
+        const double from = pitch * uniform(0.85, 1.2), to = pitch * uniform(0.85, 1.2);
+        const double f1 = uniform(300, 800), f2 = uniform(1000, 2400), hiss = uniform(0, 1) < 0.3 ? 0.3 : 0.02;
+        for (size_t i = 0; i < length && at + i < out.size(); ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(length), f = from + (to - from) * t;
+            phase += 2 * M_PI * f / 48000;
+            double v = 0;
+            for (int h = 1; h * f < 4000; ++h) {
+                const double a = h * f - f1, b = h * f - f2;
+                v += std::sin(h * phase) * (std::exp(-a * a / 45000) + 0.5 * std::exp(-b * b / 90000) + 0.03);
+            }
+            out[at + i] = level * static_cast<float>(std::sin(M_PI * t) * (v / 2 + hiss * uniform(-1, 1)));
+        }
+        at += length + static_cast<size_t>((uniform(0, 1) < 0.2 ? uniform(0.3, 0.7) : uniform(0.02, 0.08)) * 48000);
+    }
+    return out;
+}
+
+// A call as in the car: the microphone hears the speakers as loud as they are sent, 231 ms later, with the
+// cabin's reflections and a little distortion. First only the other side talks, then both, then only the user.
+void test_echo() {
+    constexpr size_t kSecond = 48000, kDelay = 231 * 48;
+    auto far = talk(24, 120, 0.4f, 1), near = talk(24, 210, 0.2f, 2);
+    std::fill(far.begin() + 16 * kSecond, far.end(), 0.0f);
+    std::fill(near.begin(), near.begin() + 10 * kSecond, 0.0f);
+    std::mt19937 rng(3);
+    std::normal_distribution<float> normal(0, 1);
+    std::vector<std::pair<size_t, float>> room{{0, 0.8f}};
+    for (size_t i = 97; i < 60 * 48; i += 31) room.emplace_back(i, 0.12f * normal(rng) * std::exp(-static_cast<float>(i) / 900));
+    std::vector<float> mic(far.size()), out(far.size());
+    for (size_t i = 0; i < mic.size(); ++i) {
+        mic[i] = near[i] + 0.0005f * normal(rng);
+        for (const auto& [later, gain] : room) if (i >= kDelay + later) mic[i] += gain * std::tanh(far[i - kDelay - later]);
+    }
+    EchoCanceller echo;
+    std::vector<int16_t> waiting;
+    int16_t block[kPeriod];
+    double before = 0, after = 0;
+    for (size_t at = 0; at + kPeriod <= mic.size(); at += kPeriod) {
+        for (size_t i = 0; i < kPeriod; ++i) {
+            waiting.insert(waiting.end(), 2, static_cast<int16_t>(std::clamp(far[at + i], -1.0f, 1.0f) * 32767));
+            block[i] = static_cast<int16_t>(std::clamp(mic[at + i], -1.0f, 1.0f) * 32767);
+        }
+        if (rng() % 2 == 0 || waiting.size() >= kPeriod * 8) { // the two threads do not run in step
+            echo.played(waiting.data(), waiting.size() / 2);
+            waiting.clear();
+        }
+        echo.clean(block, kPeriod);
+        for (size_t i = 0; i < kPeriod; ++i) out[at + i] = block[i] / 32768.0f;
+        if (at == 2 * kSecond) echo.report();
+        if (at == 10 * kSecond - kPeriod) {
+            const auto r = echo.report();
+            before = r.before_db;
+            after = r.after_db;
+        }
+    }
+    const auto level = [](const std::vector<float>& v, size_t from, size_t to) {
+        double sum = 1e-12;
+        for (size_t i = from * kSecond; i < to * kSecond; ++i) sum += static_cast<double>(v[i]) * v[i];
+        return 10 * std::log10(sum / static_cast<double>((to - from) * kSecond));
+    };
+    std::printf("       the other side alone: %.0f -> %.0f dB (as logged: %.0f -> %.0f); both: %.0f, the user in it %.0f -> %.0f dB; "
+                "the user alone %.1f -> %.1f dB\n", level(mic, 2, 10), level(out, 2, 10), before, after, level(mic, 11, 16),
+                level(near, 11, 16), level(out, 11, 16), level(near, 17, 24), level(out, 17, 24));
+    CHECK(level(mic, 2, 10) > -30 && level(out, 2, 10) < level(mic, 2, 10) - 25);
+    CHECK(std::abs(before - level(mic, 2, 10)) < 1.5 && std::abs(after - level(out, 2, 10)) < 3);
+    CHECK(level(out, 11, 16) > level(near, 11, 16) - 9);           // both at once: quieter, not gone
+    CHECK(std::abs(level(out, 17, 24) - level(near, 17, 24)) < 1.5); // alone: untouched
+    std::printf("[PASS] test_echo\n");
+}
+
 // The phone is out of reach for 1.5 s, everything in between is lost: what it still has comes back.
 void test_out_of_reach() {
     auto phone = PhoneAudio::wifi_music(60, 1024 / 48.0, 1, 3);
@@ -565,6 +644,7 @@ int main(int argc, char** argv) {
     }
     if (only.empty() || only == "car") test_as_in_the_car();
     if (only.empty() || only == "clocks") test_clocks_differ();
+    if (only.empty() || only == "echo") test_echo();
     std::printf("ALL AUDIO TESTS PASSED!\n");
     return 0;
 }

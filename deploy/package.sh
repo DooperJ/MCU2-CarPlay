@@ -27,6 +27,7 @@ cp -r webapp/tesla.carplay* "$P/webapp/"
 cp deploy/install.sh "$P/"
 cp LICENSE NOTICE.md "$P/licenses/"
 cp third_party/lwip/COPYING "$P/licenses/lwip-COPYING"
+cp build-deps/webrtc-apm/licenses/* "$P/licenses/"
 (cd "$P" && find bin scripts webapp -type f | LC_ALL=C sort | xargs sha256sum > SHA256SUMS)
 
 mkdir -p dist

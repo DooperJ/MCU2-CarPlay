@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.18)
 project(tesla_carplay VERSION 0.9.4 LANGUAGES C CXX)
-set(CARPLAY_VERSION_SUFFIX "-rc.2-audio-queue-1") # "" for a release; the tag is v<version><suffix>
+set(CARPLAY_VERSION_SUFFIX "-rc.2-echo-1") # "" for a release; the tag is v<version><suffix>
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
@@ -23,6 +23,12 @@ pkg_check_modules(X11 REQUIRED x11 xext)
 pkg_check_modules(EGL REQUIRED egl)
 pkg_check_modules(GLESV2 REQUIRED glesv2)
 pkg_check_modules(FREETYPE REQUIRED freetype2)
+
+# Echo cancelling: a static library, built once by a script of its own
+set(WEBRTC_APM ${CMAKE_SOURCE_DIR}/build-deps/webrtc-apm CACHE PATH "where third_party/build-webrtc-apm.sh has put it")
+if(NOT EXISTS ${WEBRTC_APM}/lib/libwebrtc-audio-processing-2.a)
+    message(FATAL_ERROR "Run third_party/build-webrtc-apm.sh first (needs meson and ninja-build).")
+endif()
 
 # --- Vendored lwIP 2.2.0 (userspace IPv6-only, NO_SYS=1) ---
 set(LWIP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lwip)
@@ -106,6 +112,7 @@ add_library(carplay_core STATIC
     src/app/session_hub.cpp
     src/audio/audio_mixer.cpp
     src/audio/aac_decoder.cpp
+    src/audio/echo_canceller.cpp
     src/config/settings.cpp
     src/config/phone_book.cpp
     src/tesla/car_location.cpp
@@ -117,6 +124,9 @@ add_library(carplay_core STATIC
     src/tesla/reverse_watch.cpp
 )
 target_include_directories(carplay_core PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated ${AVCODEC_INCLUDE_DIRS})
+set_source_files_properties(src/audio/echo_canceller.cpp PROPERTIES
+    INCLUDE_DIRECTORIES "${WEBRTC_APM}/include/webrtc-audio-processing-2;${WEBRTC_APM}/include"
+    COMPILE_DEFINITIONS "WEBRTC_LIBRARY_IMPL;WEBRTC_POSIX;WEBRTC_LINUX")
 target_include_directories(carplay_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${OPUS_INCLUDE_DIRS}
@@ -128,6 +138,7 @@ target_link_libraries(carplay_core PUBLIC
     ${OPUS_LIBRARIES}
     ${AVCODEC_LIBRARIES}
     ${AVUTIL_LIBRARIES}
+    ${WEBRTC_APM}/lib/libwebrtc-audio-processing-2.a # Abseil is in it
     Threads::Threads
 )
 target_compile_options(carplay_core PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
@@ -265,6 +276,6 @@ enable_testing()
 foreach(t protocol ui media wireless links)
     add_test(NAME ${t} COMMAND test_${t})
 endforeach()
-foreach(t short car clocks) # apart, as some take half a minute
+foreach(t short car clocks echo) # apart, as some take half a minute
     add_test(NAME audio_${t} COMMAND test_audio ${t})
 endforeach()

@@ -2,6 +2,7 @@
 
 #include "airplay/audio_stream.h"
 #include "audio/audio_mixer.h"
+#include "audio/echo_canceller.h"
 
 #include <atomic>
 #include <functional>
@@ -46,6 +47,7 @@ public:
         int peak = 0;              // since it was asked for, 0..32768
         int recent_peak = 0;       // since the last report
         double recent_rms = 0;
+        EchoCanceller::Report echo; // since the last report
         // Even a quiet car makes some noise: nothing but zeros is no microphone signal.
         bool silent() const { return failed || peak == 0; }
     };
@@ -67,6 +69,7 @@ private:
 
     std::mutex mic_mu_;
     std::atomic<bool> mic_stop_{true};
+    std::shared_ptr<EchoCanceller> echo_; // while the microphone is on; std::atomic_load/store
     std::thread mic_thread_;
     std::mutex mic_stats_mu_;
     MicReport mic_stats_;

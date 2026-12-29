@@ -654,9 +654,10 @@ int main(int argc, char** argv) {
                 if (!mic.running || mic.ms < last_mic_ms) mic_warned = false; // over, or another one
                 last_mic_ms = mic.running ? mic.ms : 0;
                 if (mic.running) {
-                    LOGI(kTag, "microphone (%s) %llu s: level peak %.0f dB rms %.0f dB, %llu packets, %llu read errors%s",
+                    LOGI(kTag, "microphone (%s) %llu s: level peak %.0f dB rms %.0f dB, without the echo %.0f dB, "
+                         "%llu packets, %llu read errors%s",
                          mic.audio_type.c_str(), static_cast<unsigned long long>(mic.ms / 1000), db(mic.recent_peak),
-                         db(mic.recent_rms), static_cast<unsigned long long>(mic.packets),
+                         db(mic.recent_rms), mic.echo.after_db, static_cast<unsigned long long>(mic.packets),
                          static_cast<unsigned long long>(mic.errors), mic.failed ? ", NOT OPEN" : "");
                     if (mic.ms >= 4000 && mic.silent() && !mic_warned) {
                         mic_warned = true;

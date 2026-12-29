@@ -48,7 +48,8 @@
 - 有线 CarPlay（默认），以及可选的无线 CarPlay（实验性）
 - H.264 / H.265 硬件解码，最高 60 帧，支持卡片和最大化显示
 - 触控、音乐、通话和 Siri 麦克风
-- 向 iPhone 提供车的定位和车速，用不用由 iPhone 决定（未发布，未连手机验证）
+- 通话回声消除
+- 向 iPhone 提供车的定位和车速，用不用由 iPhone 决定
 - 左侧原厂媒体卡片显示歌名和封面，方向盘可切歌
 - 车机应用菜单中的独立图标，以及中文设置界面
 
@@ -224,8 +225,10 @@ CarPlay 自己的日志不记录手机名称、序列号、热点名称和歌曲
 ```bash
 sudo apt install build-essential cmake pkg-config rsync openssh-client \
   libssl-dev libasound2-dev libopus-dev libavcodec-dev libavutil-dev libswresample-dev \
-  libva-dev libx11-dev libxext-dev libegl-dev libgles-dev libfreetype-dev fonts-noto-cjk
+  libva-dev libx11-dev libxext-dev libegl-dev libgles-dev libfreetype-dev fonts-noto-cjk \
+  meson ninja-build
 
+third_party/build-webrtc-apm.sh              # 回声消除库，只需编译一次，约 5～10 分钟
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure   # 不需要证书和车机
@@ -246,7 +249,7 @@ tests/        离线测试
 deploy/       打包、安装、启动、停止、图标注册和蓝牙补丁脚本
 webapp/       车机应用菜单的图标与配置
 assets/       界面图片
-third_party/  lwIP 2.2.0（只含编译所需文件）
+third_party/  lwIP 2.2.0（只含编译所需文件）、回声消除库的编译脚本
 ```
 
 ## 许可证

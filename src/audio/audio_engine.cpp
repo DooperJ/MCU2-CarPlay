@@ -199,6 +199,7 @@ void AudioEngine::playback_loop() {
     auto write_period = [&]() -> bool {
         bool produced = mixer_.render_s16le(buf.data(), kPeriodFrames);
         if (produced) last_active_ms = now_ms();
+        if (const auto echo = std::atomic_load(&echo_)) echo->played(buf.data(), kPeriodFrames);
 
         snd_pcm_sframes_t written = snd_pcm_writei(pcm, buf.data(), kPeriodFrames);
         if (written < 0) {
@@ -364,6 +365,7 @@ AudioEngine::MicReport AudioEngine::mic_report() {
     mic_stats_.recent_peak = 0;
     mic_square_sum_ = 0;
     mic_square_n_ = 0;
+    if (const auto echo = std::atomic_load(&echo_)) r.echo = echo->report();
     return r;
 }
 
@@ -414,8 +416,13 @@ void AudioEngine::mic_loop(MicUplinkConfig cfg) {
         }
     }
 
-    MicPacketizer packetizer(cfg.key32, static_cast<uint8_t>(cfg.payload_type));
     const size_t cap_frames = static_cast<size_t>(48000 * cfg.frame_ms / 1000);
+    std::shared_ptr<EchoCanceller> echo;
+    if (cap_frames % EchoCanceller::kBlock == 0) echo = std::make_shared<EchoCanceller>();
+    else LOGW(kTag, "no echo cancelling for packets of %d ms", cfg.frame_ms);
+    std::atomic_store(&echo_, echo);
+
+    MicPacketizer packetizer(cfg.key32, static_cast<uint8_t>(cfg.payload_type));
     std::vector<int16_t> cap_buf(cap_frames);
     uint8_t opus_out[1024];
     uint64_t last_read_ms = now_ms(), longest_read_ms = 0;
@@ -466,6 +473,7 @@ void AudioEngine::mic_loop(MicUplinkConfig cfg) {
             last_read_ms = t;
         }
         if (got != static_cast<snd_pcm_sframes_t>(cap_frames)) continue;
+        if (echo) echo->clean(cap_buf.data(), cap_frames);
 
         if (cfg.codec == AudioCodecKind::Opus && enc) {
             int nbytes = opus_encode(enc, cap_buf.data(), static_cast<int>(cap_frames),
@@ -487,6 +495,7 @@ void AudioEngine::mic_loop(MicUplinkConfig cfg) {
         }
     }
 
+    std::atomic_store(&echo_, std::shared_ptr<EchoCanceller>());
     if (enc) opus_encoder_destroy(enc);
     snd_pcm_drop(cap);
     snd_pcm_close(cap);
