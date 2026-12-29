@@ -62,8 +62,7 @@
 放在电脑的同一个文件夹里：
 
 - `MCU2-CarPlay-0.9.3.tar.gz`：从 [Releases](https://github.com/DooperJ/MCU2-CarPlay/releases) 页面下载，不用解压
-- `certificate.p7b`：你的 MFi 配件证书，见 [MFi 证书](#mfi-证书)
-- `identity.pk8`：对应的私钥
+- `certificate.p7b` 和 `identity.pk8`：MFi 证书和私钥，取得方法和 MD5 校验见 [MFi 证书](#mfi-证书)
 
 ### 2. 传到车机
 
@@ -111,12 +110,31 @@ rm -rf /tmp/carplay
 
 iPhone 只连接能出示有效 MFi 配件证书、并能用对应私钥签名的设备。需要两个文件：
 
-| 文件 | 内容 |
-|---|---|
-| `certificate.p7b` | 配件证书（DER） |
-| `identity.pk8` | 对应的 EC P-256 私钥（PKCS#8） |
+| 文件 | 内容 | 大小 | MD5 |
+|---|---|---|---|
+| `certificate.p7b` | 配件证书（PKCS#7，DER） | 607 字节 | `1c086dbd6461cf7852e1491d85df1bfe` |
+| `identity.pk8` | 对应的 EC P-256 私钥（PKCS#8） | 67 字节 | `8686bc96c046f7c1cea589d99cb1f225` |
 
-**本仓库和安装包都不附带证书，也不分发证书。** 文件名和格式与 [DashPlay](https://github.com/yizhixiaoheigou/DashPlay) 相同：如果你已经在用 DashPlay，直接使用它 `identity/offline-mfi/` 目录里的这两个文件。DashPlay 仓库本身同样不包含证书，关于证书的说明请看它的 README。
+**本仓库和安装包都不附带证书，也不分发证书。** 可以从 [DiPlay](https://github.com/shihabal3amri/DiPlay/releases) 的安卓安装包里取：
+
+1. 下载最新的 `DiPlay-<版本>.apk`，把扩展名改成 `.zip` 后解压。
+2. 取出 `assets/offline-mfi/` 里的两个文件，**保持原样，不要转换格式**。
+3. 核对 MD5，两个都要和上表一致：
+
+```sh
+# Windows（PowerShell）
+Get-FileHash -Algorithm MD5 certificate.p7b, identity.pk8
+# macOS
+md5 certificate.p7b identity.pk8
+# Linux
+md5sum certificate.p7b identity.pk8
+```
+
+（Windows 显示大写字母，不影响比较。）
+
+MD5 不一致时请重新取一次。证书格式不对时，程序可能照常启动，手机也能配对，但进不了 CarPlay。上表的值取自 DiPlay 0.2.23；如果 DiPlay 以后换了证书，或者你用的是自己的证书，MD5 会不同。
+
+这是很多人共用的实验证书，并非签发给本项目，Apple 随时可能让它失效。只供个人使用，不要再分发。
 
 缺少证书时，安装脚本和主程序都会直接报错退出。请不要公开你的私钥。
 
@@ -172,6 +190,9 @@ sh bsa-dg-overlay.sh revert         # 撤销蓝牙补丁（用过无线才需要
 
 **报错 `No usable MFi credentials`**
 证书缺失，或两个文件的格式不对，见 [MFi 证书](#mfi-证书)。
+
+**手机已经配对，但一直进不了 CarPlay**
+先核对证书：在车机上运行 `md5sum /home/thirdparty/carplay/mfi/*`，结果要和 [MFi 证书](#mfi-证书)里的一致。不一致就重新取这两个文件，再重复安装的第 2、3 步。
 
 **插线后没有反应**
 确认数据线支持数据传输，解锁 iPhone 并留意“信任”弹窗，再重新插拔一次。
@@ -260,7 +281,7 @@ third_party/  lwIP 2.2.0（只含编译所需文件）、回声消除库的编�
 
 A native CarPlay receiver that runs directly on the Tesla Model 3 Intel MCU2 head unit: wired by default, optional experimental wireless. No external box and no browser streaming.
 
-- **Requirements:** root and SSH access to the car (not covered here), your own MFi accessory certificate and private key (not included), and any computer with `ssh` and `scp` (Windows, macOS or Linux). Tested only on Chinese firmware `2026.26.200.11`; the menu icon is limited to the `CN` region in `webapp.json`.
+- **Requirements:** root and SSH access to the car (not covered here), an MFi accessory certificate and private key (not included; take `certificate.p7b` and `identity.pk8` unchanged from `assets/offline-mfi/` in the latest [DiPlay](https://github.com/shihabal3amri/DiPlay/releases) APK and compare their MD5 with the [table above](#mfi-证书)), and any computer with `ssh` and `scp` (Windows, macOS or Linux). Tested only on Chinese firmware `2026.26.200.11`; the menu icon is limited to the `CN` region in `webapp.json`.
 - **Install:** copy the package from Releases together with `certificate.p7b` and `identity.pk8` into `/tmp/carplay/` on the car, unpack it there, then run `sh MCU2-CarPlay/install.sh` and `sh /home/thirdparty/carplay/scripts/start-carplay.sh`. Run the latter again after every reboot of the head unit.
 - **Building from source** is optional and needs Ubuntu 24.04, because the program links against the libraries on the car.
 - **Wireless** relaxes the seccomp sandbox of the car's Bluetooth service at runtime. The patch is applied automatically when wireless is enabled, has no automatic rollback, and is undone by `bsa-dg-overlay.sh revert` or a reboot.
