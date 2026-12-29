@@ -48,7 +48,7 @@ jobs:
           file="MCU2-CarPlay-${TAG#v}.tar.gz"
           [ -f "$file" ] || { echo "Tag $TAG does not match the version in CMakeLists.txt"; ls; exit 1; }
           pre=""
-          case "$TAG" in v0.*|*-rc.*) pre=--prerelease ;; esac # 0.x or a candidate: not a final version
+          case "$TAG" in *-rc.*) pre=--prerelease ;; esac # a candidate; anything else becomes the latest version
           # The section of this version, with links that also work outside the repository.
           awk -v v="${TAG#v}" '/^## /{on = ($2 == v); next} on' CHANGELOG.md |
               sed "s#](README.md#](https://github.com/$GH_REPO/blob/$TAG/README.md#g" > notes.md
