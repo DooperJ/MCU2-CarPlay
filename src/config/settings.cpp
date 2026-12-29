@@ -55,6 +55,9 @@ Settings load_settings(const std::string& path) {
         if (key == "display_level") {
             int v = std::atoi(val.c_str());
             if (v >= 1 && v <= kDisplaySizeLevels) s.size_level = v;
+        } else if (key == "dock") {
+            if (val == "bottom") s.dock = DockPosition::Bottom;
+            else if (val == "driver") s.dock = DockPosition::Driver;
         } else if (key == "fps") {
             int v = std::atoi(val.c_str());
             if (v == 30 || v == 60) s.fps = v;
@@ -85,6 +88,8 @@ bool save_settings(const std::string& path, const Settings& s) {
     std::string out;
     out += std::string("connection=") + (s.connection == ConnectionMode::PreferWired ? "auto" : "wired") + "\n";
     out += "display_level=" + std::to_string(s.size_level) + "\n";
+    out += std::string("dock=") + (s.dock == DockPosition::Bottom ? "bottom"
+                                   : s.dock == DockPosition::Driver ? "driver" : "auto") + "\n";
     out += "fps=" + std::to_string(s.fps) + "\n";
     out += std::string("codec=") + (s.hevc ? "h265" : "h264") + "\n";
     out += std::string("bg_render=") + (s.bg_render ? "on" : "off") + "\n";

@@ -805,7 +805,7 @@ void WirelessLink::run_session(const BdAddr& target) {
     AirPlayServer airplay(net, mfi_, hap_store_, server_cfg, std::move(cbs));
     airplay.update_device_id(dev_id);
     const Display d = hooks_.display();
-    airplay.configure_display(d.size, d.fps, d.hevc);
+    airplay.configure_display(d.size, d.fps, d.hevc, d.dock);
     net.set_tick([&airplay] { airplay.poll_timers(now_ms()); }, 5);
     net.start();
     std::promise<bool> listening;

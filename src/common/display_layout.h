@@ -8,8 +8,7 @@ namespace carplay {
 constexpr int kCanvasWidth = 1920;
 constexpr int kCanvasHeight = 1104; // multiple of 16 for H.264/HEVC; the lowest 4 lines are not shown
 
-constexpr int kStatusBarHeight = 60; // Tesla's bars lie on top of a full screen window
-constexpr int kBottomBarY = 1100;
+constexpr int kBottomBarY = 1100; // Tesla's bottom bar lies on top of a full screen window; the status bar is hidden then
 constexpr int kCardHeight = 1040;
 
 struct PixelSize {
@@ -38,14 +37,16 @@ constexpr int view_area_for_window(int w, int h) {
     return (w >= 1500) ? kViewAreaMaximized : ((h <= 1000) ? kViewAreaCardTopbar : kViewAreaCard);
 }
 
+// Where the phone keeps its dock. The values are the ones it takes as viewAreaStatusBarEdge.
+enum class DockPosition {
+    Auto = 0, // the phone chooses, by the shape of the picture
+    Bottom = 1,
+    Driver = 2, // the left, as we always declare a left hand drive car
+};
+
 // The part of a window that is ours to draw: a full screen window (1920x1200) goes on behind the bar.
 constexpr int content_height(int w, int h) {
     return (w >= 1500 && h > kBottomBarY) ? kBottomBarY : h;
-}
-
-// How much of its top lies under the status bar.
-constexpr int top_inset(int w, int h) {
-    return (w >= 1500 && h > kCardHeight) ? kStatusBarHeight : 0;
 }
 
 // Physical size declared for the whole canvas. The iPhone picks its icon/text scale from it:

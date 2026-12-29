@@ -50,11 +50,13 @@ public:
         FactoryPaired,      // the phone has to be removed from the car's own Bluetooth first
     };
     enum class Hit {
-        None, OpenSettings, Done, FullscreenOn, Layout, Connection, Size, Fps, Codec, PairWireless, ConnectWireless, SwitchWifiOn, TogglePhone,
+        None, OpenSettings, Done, Tab, FullscreenOn, Layout, Connection, Size, Dock, Fps, Codec, PairWireless, ConnectWireless, SwitchWifiOn, TogglePhone,
         ForgetWired, ForgetWireless, ForgetAll, // index = phone
-        ToggleAdvanced, ReverseRestore, BgRender, MediaPanel, ToggleStatus,
-        ToggleFeedback, FeedbackKind, SendFeedback, Apply, CloseNote
+        ReverseRestore, BgRender, MediaPanel, ToggleStatus, FeedbackKind, SendFeedback, Apply, CloseNote
     };
+
+    // The pages of the drawer; index of Hit::Tab.
+    enum class Tab { Connection, Picture, More };
 
     struct HitBox {
         RectF rect;
@@ -156,14 +158,14 @@ private:
         LinkKind session = LinkKind::None;
         Hit pressed = Hit::None;
         int pressed_index = 0;
+        Tab tab = Tab::Connection;
         int scroll = 0;
-        bool advanced_open = false;
         bool status_open = false;
-        bool feedback_offered = false, feedback_open = false;
+        bool feedback_offered = false;
         int feedback_kind = -1;
         Report report = Report::Choosing;
         FeedbackResult report_result;
-        bool can_apply = false;
+        bool changed = false, can_apply = false; // something waits for "save"; and may be saved now
         bool full_available = false;
         std::string hint;
         std::vector<std::pair<std::string, std::string>> status;
@@ -173,8 +175,8 @@ private:
                    wired_in_use == o.wired_in_use && wireless_in_use == o.wireless_in_use &&
                    expanded == o.expanded && confirm == o.confirm &&
                    pressed == o.pressed && pressed_index == o.pressed_index &&
-                   scroll == o.scroll && advanced_open == o.advanced_open &&
-                   feedback_offered == o.feedback_offered && feedback_open == o.feedback_open &&
+                   scroll == o.scroll && tab == o.tab &&
+                   feedback_offered == o.feedback_offered && changed == o.changed &&
                    feedback_kind == o.feedback_kind && report == o.report &&
                    report_result.number == o.report_result.number && report_result.log == o.report_result.log && report_result.refused == o.report_result.refused &&
                    status_open == o.status_open && can_apply == o.can_apply && full_available == o.full_available &&
@@ -191,14 +193,15 @@ private:
     void move_locked(float x, float y);
     const HitBox* find_hit_locked(float x, float y) const;
     void close_locked();
-    void reset_feedback_locked();
+    void open_locked();
+    bool reset_feedback_locked(); // true: there is an answer the user has not seen
     bool refused_locked() const { return report_ == Report::Failed && report_result_.refused != FeedbackResult::Refused::No; }
 
     struct PanelLayout {
         std::vector<HitBox> hits;
         RectF body;
         float content_h = 0;
-        float phone_bottom = 0, advanced_bottom = 0, status_bottom = 0; // of the opened cards
+        float phone_bottom = 0, status_bottom = 0; // of the opened cards
     };
     // A numbered guide; `active` is the step to do now, earlier ones are ticked off.
     struct Steps {
@@ -254,18 +257,17 @@ private:
     Hit confirm_ = Hit::None;
     uint64_t confirm_until_ = 0;
     bool guide_open_ = false; // wireless was just switched on and there is no phone for it yet
-    bool advanced_open_ = false;
     bool status_open_ = false;
-    bool feedback_open_ = false;
     int feedback_kind_ = -1; // index in kFeedbackKinds
     Report report_ = Report::Choosing;
     FeedbackResult report_result_;
     bool feedback_seen_ = false; // the answer was on screen
     // Drawer and gesture
     bool panel_open_ = false;
+    Tab tab_ = Tab::Connection;
     bool page_visible_ = true;
     float scroll_ = 0;
-    enum class ScrollTo { None, Phone, Advanced, Status, End } scroll_to_ = ScrollTo::None;
+    enum class ScrollTo { None, Phone, Status } scroll_to_ = ScrollTo::None;
     bool touching_ = false;
     bool dragging_ = false;
     float down_x_ = 0, down_y_ = 0, last_x_ = 0, last_y_ = 0, scroll_at_down_ = 0;

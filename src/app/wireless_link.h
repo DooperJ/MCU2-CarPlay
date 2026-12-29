@@ -61,6 +61,7 @@ public:
         PhysicalSizeMm size;
         int fps = 60;
         bool hevc = false;
+        DockPosition dock = DockPosition::Auto;
     };
     // Called on the worker or an I/O thread.
     struct Hooks {

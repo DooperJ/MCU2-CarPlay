@@ -147,10 +147,10 @@ int main(int argc, char** argv) {
     PhoneBook phone_book(state_dir);
 
     LOGI(kTag, "carplayd " CARPLAY_VERSION);
-    LOGI(kTag, "Starting carplayd (audio=%s wireless=%d size=%d fps=%d hevc=%d bg_render=%d full=%d media_panel=%d mic=%d panel=%d headless=%d)",
+    LOGI(kTag, "Starting carplayd (audio=%s wireless=%d size=%d dock=%d fps=%d hevc=%d bg_render=%d full=%d media_panel=%d mic=%d panel=%d headless=%d)",
          audio_mode == AudioMode::Media1 ? "media1" : "media0",
          settings.connection == ConnectionMode::PreferWired ? 1 : 0,
-         settings.size_level, settings.fps, settings.hevc ? 1 : 0,
+         settings.size_level, static_cast<int>(settings.dock), settings.fps, settings.hevc ? 1 : 0,
          settings.bg_render ? 1 : 0, settings.fullscreen ? 1 : 0, settings.media_panel ? 1 : 0,
          use_mic ? 1 : 0, use_media_panel ? 1 : 0, headless ? 1 : 0);
 
@@ -238,9 +238,9 @@ int main(int argc, char** argv) {
             if (media_panel) media_panel->set_enabled(s.media_panel);
             reverse.set_enabled(s.reverse_restore);
             arbiter.set_wireless_enabled(s.connection == ConnectionMode::PreferWired);
-            LOGI(kTag, "settings saved: wireless=%d size=%d fps=%d hevc=%d bg_render=%d media_panel=%d (reconnect=%d)",
+            LOGI(kTag, "settings saved: wireless=%d size=%d dock=%d fps=%d hevc=%d bg_render=%d media_panel=%d (reconnect=%d)",
                  s.connection == ConnectionMode::PreferWired ? 1 : 0,
-                 s.size_level, s.fps, s.hevc ? 1 : 0, s.bg_render ? 1 : 0, s.media_panel ? 1 : 0,
+                 s.size_level, static_cast<int>(s.dock), s.fps, s.hevc ? 1 : 0, s.bg_render ? 1 : 0, s.media_panel ? 1 : 0,
                  need_reconnect ? 1 : 0);
             if (!need_reconnect) return ApplyResult::Applied;
             // /info is only read at session start.
@@ -413,7 +413,7 @@ int main(int argc, char** argv) {
         wh.display = [&]() {
             std::lock_guard<std::mutex> lk(settings_mu);
             wireless_fps.store(settings.fps);
-            return WirelessLink::Display{display_size_mm(settings.size_level), settings.fps, settings.hevc};
+            return WirelessLink::Display{display_size_mm(settings.size_level), settings.fps, settings.hevc, settings.dock};
         };
         wh.session = hub.callbacks_for(LinkKind::Wireless);
         wh.on_server = [&](AirPlayServer* server) {
@@ -529,7 +529,8 @@ int main(int argc, char** argv) {
                 now_settings = settings;
             }
             wired_fps.store(now_settings.fps);
-            airplay.configure_display(display_size_mm(now_settings.size_level), now_settings.fps, now_settings.hevc);
+            airplay.configure_display(display_size_mm(now_settings.size_level), now_settings.fps, now_settings.hevc,
+                                      now_settings.dock);
             airplay.start_listening();
             // A session starts in the card layout; a window that is already maximized must say so.
             if (renderer) {

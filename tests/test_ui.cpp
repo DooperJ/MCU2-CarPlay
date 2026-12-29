@@ -33,6 +33,7 @@
 
 using namespace carplay;
 using Hit = AppUi::Hit;
+using Tab = AppUi::Tab;
 using Contacts = std::vector<HidTouchContact>;
 
 namespace {
@@ -56,6 +57,7 @@ void test_settings_store() {
     Settings s;
     s.connection = ConnectionMode::PreferWired;
     s.size_level = 4;
+    s.dock = DockPosition::Driver;
     s.fps = 30;
     s.hevc = true;
     s.bg_render = true;
@@ -80,13 +82,18 @@ void test_settings_store() {
     Settings video_chg = s;
     video_chg.fps = 60;
     CHECK(video_chg.needs_reconnect(s));
-    write_text(path, "connection=5g\ndisplay_level=9\nfps=abc\ncodec=vp9\nbg_render=maybe\nmedia_panel=huh\n=\ngarbage\nfuture=1\n");
+    Settings dock_chg = s;
+    dock_chg.dock = DockPosition::Bottom;
+    CHECK(dock_chg != s && dock_chg.needs_reconnect(s));
+    CHECK(save_settings(path, dock_chg) && load_settings(path) == dock_chg);
+    write_text(path, "connection=5g\ndisplay_level=9\ndock=top\nfps=abc\ncodec=vp9\nbg_render=maybe\nmedia_panel=huh\n=\ngarbage\nfuture=1\n");
     CHECK(load_settings(path) == Settings{});
     write_text(path, "fps=30\n");
     CHECK(load_settings(path).fps == 30 && load_settings(path).size_level == kDefaultDisplaySize);
     // Level numbers from before the sizes were redefined are not carried over; the rest is.
     write_text(path, "connection=auto\ndisplay_size=2\nfps=30\ncodec=h265\nbg_render=on\nmedia_panel=off\n");
     s.size_level = kDefaultDisplaySize;
+    s.dock = DockPosition::Auto; // files from before there was a choice
     CHECK(load_settings(path) == s);
     CHECK(!save_settings(dir + "/missing/settings.properties", s));
     CHECK(std::system(("rm -rf " + dir).c_str()) == 0);
@@ -169,7 +176,6 @@ void test_display_layout_and_info() {
     CHECK(view_area_for_window(1180, 1040) == kViewAreaCard);
     CHECK(view_area_for_window(1920, 1040) == kViewAreaMaximized);
     CHECK(content_height(1920, 1200) == 1100 && content_height(1180, 1040) == 1040);
-    CHECK(top_inset(1920, 1100) == 60 && top_inset(1920, 1040) == 0 && top_inset(1180, 1040) == 0);
     CHECK(view_area_for_window(1180, 980) == kViewAreaCardTopbar);
     const int widths[] = {280, 330, 420, 570, 750}, heights[] = {161, 190, 242, 328, 431};
     for (int l = 1; l <= kDisplaySizeLevels; ++l) {
@@ -190,8 +196,17 @@ void test_display_layout_and_info() {
     CHECK(disp->get("maxFPS")->as_int() == 60);
     CHECK(disp->get("viewAreas")->array_val.size() == 3);
     const PlistValue& full = disp->get("viewAreas")->array_val[1];
-    CHECK(full.get("heightPixels")->as_int() == 1100 && full.get("originYPixels")->as_int() == 0);
-    CHECK(full.get("safeArea")->get("originYPixels")->as_int() == 60 && full.get("safeArea")->get("heightPixels")->as_int() == 1040);
+    CHECK(full.get("heightPixels")->as_int() == 1100 && full.get("originYPixels")->as_int() == 0); // no strip at the top
+    // Square corners, apps up to the edge. The phone ends the session over a safeArea next to
+    // cornerMasks, over an odd number, and over an area that is not within the canvas.
+    CHECK(disp->get("cornerMasks")->as_bool());
+    for (const PlistValue& a : disp->get("viewAreas")->array_val) {
+        const int x = a.get("originXPixels")->as_int(), y = a.get("originYPixels")->as_int();
+        const int w = a.get("widthPixels")->as_int(), h = a.get("heightPixels")->as_int();
+        CHECK(!a.get("safeArea") && !a.get("viewAreaStatusBarEdge"));
+        CHECK(x % 2 == 0 && y % 2 == 0 && w % 2 == 0 && h % 2 == 0);
+        CHECK(x >= 0 && y >= 0 && x + w <= 1920 && y + h <= 1104);
+    }
     CHECK(disp->get("viewAreas")->array_val[0].get("heightPixels")->as_int() == 1040);
     CHECK(disp->get("viewAreas")->array_val[2].get("heightPixels")->as_int() == 980);
     CHECK(!info.get("hevcInfo") && !info.get("oemIcons"));
@@ -199,11 +214,15 @@ void test_display_layout_and_info() {
     cfg.oem_icon_label = "投屏设置";
     cfg.oem_icon_png = {1, 2, 3};
     AirPlayServer srv(stack, mfi, store, cfg, {});
-    srv.configure_display(display_size_mm(5), 30, true);
+    srv.configure_display(display_size_mm(5), 30, true, DockPosition::Driver);
     info = srv.build_info_plist();
     disp = &info.get("displays")->array_val[0];
     CHECK(disp->get("widthPhysical")->as_int() == 750 && disp->get("maxFPS")->as_int() == 30);
     CHECK(info.get("hevcInfo"));
+    for (const PlistValue& a : disp->get("viewAreas")->array_val) CHECK(a.get("viewAreaStatusBarEdge")->as_int() == 2);
+    srv.configure_display(display_size_mm(5), 30, true, DockPosition::Bottom);
+    CHECK(srv.build_info_plist().get("displays")->array_val[0].get("viewAreas")->array_val[1]
+              .get("viewAreaStatusBarEdge")->as_int() == 1);
     CHECK(info.get("oemIconVisible")->as_bool() && info.get("oemIconLabel")->as_string() == "投屏设置");
     const PlistValue& icon = info.get("oemIcons")->array_val[0];
     CHECK(icon.get("widthPixels")->as_int() == 180 && icon.get("imageData")->data_val.size() == 3);
@@ -404,6 +423,7 @@ struct Harness {
         CHECK(r.w > 0);
         tap(r.cx(), r.cy());
     }
+    void page(AppUi::Tab t) { tap(Hit::Tab, static_cast<int>(t)); }
     void drag(float x, float y0, float y1) {
         ui.on_touch({contact(x, y0, true)});
         ui.on_touch({contact(x, (y0 + y1) / 2, true)});
@@ -421,17 +441,19 @@ void test_window_mode_choice() {
     Harness x(1920, 1100);
     x.ui.set_phones(kPhones, "");
     AppUi::Frame f = x.settle();
-    CHECK(x.find(Hit::OpenSettings, 0).y >= kStatusBarHeight);
     x.tap(Hit::OpenSettings);
     f = x.settle();
-    CHECK(f.panel_rect.y >= kStatusBarHeight && f.panel_rect.bottom() <= 1100);
+    CHECK(f.panel_rect.y >= 0 && f.panel_rect.bottom() <= 1100);
+    x.page(Tab::Picture);
     CHECK(x.find(Hit::Layout, 1).w == 0 && !x.ui.can_go_fullscreen());
     x.tap(Hit::FullscreenOn, 1);
     x.tap(Hit::Layout, 1);
     CHECK(x.layouts == std::vector<int>{1} && !x.ui.can_go_fullscreen()); // QtCar does not know the app yet
     x.ui.set_fullscreen_available(true);
     x.settle();
+    x.page(Tab::Connection);
     x.tap(Hit::Connection, 1);
+    x.page(Tab::Picture);
     CHECK(x.ui.can_go_fullscreen());
     x.tap(Hit::Layout, 1);
     CHECK(x.layouts == (std::vector<int>{1, 2}) && x.applied.empty() && x.find(Hit::Layout, 1).w == 0);
@@ -441,6 +463,7 @@ void test_window_mode_choice() {
     x.ui.set_fullscreen(false);
     x.settle();
     if (x.find(Hit::OpenSettings, 0).w > 0) x.tap(Hit::OpenSettings); // applying may have closed the drawer
+    x.page(Tab::Picture);
     x.tap(Hit::Layout, 1);
     x.tap(Hit::FullscreenOn, 0); // off while in full screen: back to the card
     CHECK(x.layouts == (std::vector<int>{1, 2, 2, 0}) && !x.ui.can_go_fullscreen());
@@ -568,6 +591,7 @@ void test_drawer() {
     for (const auto& sz : sizes) {
         Harness x(sz[0], sz[1]);
         x.ui.set_phones(kPhones, "");
+        x.ui.set_fullscreen_available(true);
         x.settle();
         CHECK(x.ui.wants_touch());
         const std::string tag = std::to_string(x.w) + "x" + std::to_string(x.h);
@@ -584,26 +608,33 @@ void test_drawer() {
         f = x.settle();
         CHECK(f.panel && f.panel_rect.x > x.w * 0.5f && f.panel_rect.right() <= x.w && f.dim > 0.4f);
         CHECK(!f.panel_changed && !f.page_changed); // nothing is redrawn while idle
-        save_shot("drawer-idle-" + tag, f, x.w, x.h);
-        // Every control stays inside the drawer; those outside the scroll area are fully visible.
-        for (const auto& b : x.ui.hit_boxes_for_test()) {
-            CHECK(b.rect.x >= f.panel_rect.x && b.rect.right() <= f.panel_rect.right());
-            if (!b.scrolls) CHECK(b.rect.y >= f.panel_rect.y && b.rect.bottom() <= f.panel_rect.bottom());
-            CHECK(b.rect.h >= 48 && b.rect.w >= 60);
+        // Every control stays inside the drawer; those outside the scroll area are fully visible. Each
+        // page fits without scrolling here.
+        for (Tab t : {Tab::Connection, Tab::More, Tab::Picture}) {
+            x.page(t);
+            f = x.settle();
+            save_shot("drawer-" + std::to_string(static_cast<int>(t)) + "-" + tag, f, x.w, x.h);
+            for (const auto& b : x.ui.hit_boxes_for_test()) {
+                CHECK(b.rect.x >= f.panel_rect.x && b.rect.right() <= f.panel_rect.right());
+                CHECK(b.rect.y >= f.panel_rect.y && b.rect.bottom() <= f.panel_rect.bottom());
+                CHECK(b.rect.h >= 48 && b.rect.w >= 60);
+            }
+            CHECK(x.find(Hit::Apply, 0).w == 0); // nothing to save
         }
-
-        // Nothing changed: the button does nothing.
-        x.tap(Hit::Apply);
-        CHECK(x.applied.empty());
         x.tap(Hit::Size, 3);
         x.tap(Hit::Fps, 30);
         x.tap(Hit::Codec, 1);
+        save_shot("drawer-changed-" + tag, x.settle(), x.w, x.h);
+        for (int l = 1; l <= kDisplaySizeLevels; ++l) CHECK(x.find(Hit::Size, l).bottom() < x.find(Hit::Apply, 0).y);
+        x.page(Tab::More); // changes wait while looking elsewhere
+        CHECK(x.find(Hit::Apply, 0).w > 0);
         // Closing without saving throws the edits away.
         x.tap(Hit::Done);
         CHECK(!x.settle().panel);
         x.tap(Hit::OpenSettings);
-        x.tap(Hit::Apply);
-        CHECK(x.applied.empty());
+        CHECK(x.find(Hit::Apply, 0).w == 0 && x.applied.empty());
+        CHECK(x.find(Hit::Connection, 0).w > 0); // no picture yet: opens with the connection
+        x.page(Tab::Picture);
 
         // No phone: only saves and stays open.
         x.result = ApplyResult::Saved;
@@ -618,6 +649,11 @@ void test_drawer() {
         x.tap(Hit::Apply);
         x.tap(Hit::Apply);
         CHECK(x.applied.size() == 3 && x.settle().panel);
+
+        x.result = ApplyResult::Saved;
+        x.tap(Hit::Dock, 2);
+        x.tap(Hit::Apply);
+        CHECK(x.applied.size() == 4 && x.applied[3].dock == DockPosition::Driver);
 
         // Tap on the free area to the left closes.
         x.tap(100, 500);
@@ -640,9 +676,10 @@ void test_drawer_over_video() {
     CHECK(x.ui.wants_touch());
     f = x.settle();
     CHECK(!f.page && f.panel);
+    CHECK(x.find(Hit::Size, 1).w > 0); // opens with what concerns the picture
+    save_shot("drawer-over-video", f, x.w, x.h);
     // The phone in use cannot be forgotten; others need a second tap.
-    const float top = x.find(Hit::Size, 1).y;
-    x.drag(x.find(Hit::Size, 4).cx(), 860, 450); // the list starts below the fold
+    x.page(Tab::Connection);
     const auto forget_buttons = [&] {
         int n = 0;
         for (const auto& b : x.ui.hit_boxes_for_test()) n += b.id == Hit::ForgetWired || b.id == Hit::ForgetWireless || b.id == Hit::ForgetAll;
@@ -673,23 +710,21 @@ void test_drawer_over_video() {
     x.tap(Hit::ForgetWired, 1);
     CHECK((x.forgotten == std::vector<std::string>{"B|bt:B", "|bt:B", "B|"}));
     x.tap(Hit::TogglePhone, 1);
-    x.drag(x.find(Hit::Fps, 60).cx(), 300, 1000);
-    x.tap(Hit::Size, 2);
-    x.drag(x.find(Hit::Size, 4).cx(), 860, 450);
-    x.drag(x.find(Hit::Size, 4).cx(), 450, 900);
-    CHECK(x.find(Hit::Size, 1).y == top);
 
     // Scrolling: a drag moves the list and is not a tap.
-    const float before = x.find(Hit::Size, 1).y;
-    x.drag(x.find(Hit::Size, 4).cx(), 860, 300);
-    const float scrolled = x.find(Hit::Size, 1).y;
-    CHECK(scrolled < before - 50);
     x.tap(Hit::ToggleStatus); // opens and scrolls the details into view
-    CHECK(x.find(Hit::Size, 1).y < scrolled - 100);
+    x.tap(Hit::TogglePhone, 1);
     save_shot("drawer-status", x.settle(), x.w, x.h);
-    x.drag(x.find(Hit::Size, 4).cx(), 200, 860);
-    x.drag(x.find(Hit::Size, 4).cx(), 200, 860);
-    CHECK(x.find(Hit::Size, 1).y == before);
+    const float cx = x.find(Hit::Connection, 1).cx();
+    x.drag(cx, 400, 900);
+    const float before = x.find(Hit::Connection, 1).y;
+    x.drag(cx, 800, 500);
+    CHECK(x.find(Hit::Connection, 1).y < before - 10 && x.find(Hit::Apply, 0).w == 0);
+    x.page(Tab::Picture); // another page starts at its top, and so does the first one again
+    x.page(Tab::Connection);
+    CHECK(x.find(Hit::Connection, 1).y == before && x.find(Hit::ForgetAll, 1).w == 0);
+    x.page(Tab::Picture);
+    x.tap(Hit::Size, 2);
 
     // Not during a call.
     x.ui.set_in_call(true);
@@ -730,6 +765,7 @@ void test_drawer_over_video() {
     // Cable pulled while applying: ask for the phone again instead of waiting forever.
     x.ui.open_panel();
     x.settle();
+    x.page(Tab::Picture);
     x.tap(Hit::Size, 4);
     // The USB thread may tear the session down before the apply call even returns.
     AppUi::Page seen = AppUi::Page::WaitingUsb;
@@ -748,26 +784,26 @@ void test_drawer_over_video() {
     x.t += 11000;
     CHECK(x.settle().page_kind == AppUi::Page::WaitingUsb);
 
-    // Advanced settings: collapsible, hot-applied without reconnecting (even during a call).
+    // Switches: at once, without reconnecting (even during a call) and without what waits for "save".
     x.video = true;
     x.ui.set_session(true, "小明的 iPhone", 60);
     x.ui.set_in_call(true);
     x.ui.open_panel();
-    f = x.settle();
-    CHECK(x.find(Hit::BgRender, 1).w == 0 && x.find(Hit::MediaPanel, 0).w == 0);
-    x.drag(x.find(Hit::Size, 4).cx(), 860, 300); // scroll down to bring Advanced card into view
-    x.tap(Hit::ToggleAdvanced);
-    f = x.settle();
-    CHECK(x.find(Hit::BgRender, 1).w >= 60 && x.find(Hit::BgRender, 1).h >= 48);
-    CHECK(x.find(Hit::MediaPanel, 0).w >= 60 && x.find(Hit::MediaPanel, 0).h >= 48);
-    save_shot("drawer-advanced", f, x.w, x.h);
+    x.settle();
+    x.tap(Hit::Fps, 30);
+    x.page(Tab::More);
     x.result = ApplyResult::Applied;
     x.tap(Hit::ReverseRestore, 0);
     x.tap(Hit::BgRender, 1);
     x.tap(Hit::MediaPanel, 0);
-    x.tap(Hit::Apply);
-    CHECK(x.applied.size() == 3 && x.applied[2].bg_render && !x.applied[2].media_panel && !x.applied[2].reverse_restore);
+    CHECK(x.applied.size() == 5 && x.applied[4].bg_render && !x.applied[4].media_panel && !x.applied[4].reverse_restore);
+    CHECK(x.applied[4].fps == 60);
+    x.result = ApplyResult::Failed;
+    x.tap(Hit::MediaPanel, 1);
+    CHECK(x.applied.size() == 6 && x.find(Hit::MediaPanel, 1).w > 0); // not saved: still off
     CHECK(x.settle().panel); // stays open, no reconnect / Page::Applying!
+    x.page(Tab::Picture);
+    CHECK(x.find(Hit::Apply, 0).w > 0);
     x.ui.set_in_call(false);
     std::printf("[PASS] test_drawer_over_video\n");
 }
@@ -829,9 +865,6 @@ void test_short_lived_messages() {
             x.ui.on_touch({x.contact(r.cx(), r.cy(), false)});
             return frame();
         };
-        for (int y : {860, 700, 560}) x.ui.on_touch({x.contact(x.find(Hit::Size, 4).cx(), y, true)}); // below the fold
-        x.ui.on_touch({x.contact(x.find(Hit::Size, 4).cx(), 560, false)});
-        frame();
         tap(Hit::TogglePhone);
         frame();
         const RectF at = x.find(h, 0);
@@ -839,7 +872,7 @@ void test_short_lived_messages() {
         CHECK(f.panel_changed || x.find(h, 0).w > 0);
         // The question must not push the button away, nor below the edge: people tap twice in one place.
         const RectF now = x.find(h, 0);
-        CHECK(now.x == at.x && now.y == at.y && now.bottom() < x.find(Hit::Apply, 0).y - 60);
+        CHECK(now.x == at.x && now.y == at.y && now.bottom() < x.h - 100);
         if (h == Hit::ForgetAll) save_shot("drawer-confirm-forget", f, x.w, x.h);
         if (h == Hit::ForgetWired) save_shot("drawer-confirm-wired", f, x.w, x.h);
         CHECK(x.forgotten.empty());
@@ -1128,7 +1161,6 @@ void test_connection_mode() {
     x.video = true;
     x.settle();
     CHECK(x.find(Hit::PairWireless, 1).w == 0);
-    x.drag(x.find(Hit::Size, 4).cx(), 860, 450);
     x.tap(Hit::TogglePhone, 0);
     CHECK(x.find(Hit::ForgetWired, 0).w > 0 && x.find(Hit::ForgetWireless, 0).w == 0 && x.find(Hit::ForgetAll, 0).w == 0);
     save_shot("drawer-phone-wireless", x.settle(), x.w, x.h);
@@ -1139,7 +1171,6 @@ void test_connection_mode() {
     x.ui.set_phones(phones, "", "bt:11:22:33:44:55:66");
     x.settle();
     x.tap(Hit::TogglePhone, 0);
-    x.drag(x.find(Hit::Size, 4).cx(), 300, 1000);
     // Wired only ends it, so not during a call.
     x.ui.set_in_call(true);
     x.settle();
@@ -1150,6 +1181,7 @@ void test_connection_mode() {
     save_shot("drawer-leave-wireless", x.settle(), x.w, x.h);
     // New picture settings reconnect it, which takes longer than over the cable.
     x.tap(Hit::Connection, 1);
+    x.page(Tab::Picture);
     x.tap(Hit::Size, 1);
     x.result = ApplyResult::Restarting;
     x.tap(Hit::Apply);
@@ -1182,19 +1214,13 @@ void test_feedback() {
     for (const auto& sz : sizes) {
         Harness x(sz[0], sz[1]);
         const auto shot = [&](const char* name) { save_shot(std::string("feedback-") + name + "-" + std::to_string(x.w) + "x" + std::to_string(x.h), x.settle(), x.w, x.h); };
-        const auto to_card = [&] {
-            const RectF size = x.find(Hit::Size, 4);
-            for (int i = 0; i < 3; ++i) x.drag(size.cx(), x.h * 0.75f, x.h * 0.25f);
-        };
         x.ui.set_phones(kPhones, "");
         x.ui.open_panel();
         x.settle();
-        to_card();
-        CHECK(x.find(Hit::ToggleFeedback, 0).y > x.find(Hit::ToggleStatus, 0).y); // the last one
-        x.tap(Hit::ToggleFeedback);
+        x.page(Tab::More);
         shot("open");
         // Everything of it is on screen, and nothing is sent before a kind is chosen.
-        CHECK(x.find(Hit::SendFeedback, 0).bottom() < x.h - 150);
+        CHECK(x.find(Hit::SendFeedback, 0).bottom() < x.h - 60);
         x.tap(Hit::SendFeedback);
         CHECK(x.reports.empty());
         x.tap(Hit::FeedbackKind, 1);
@@ -1229,8 +1255,7 @@ void test_feedback() {
         x.ui.feedback_done(sent);
         x.ui.open_panel();
         x.settle();
-        to_card();
-        CHECK(x.find(Hit::FeedbackKind, 0).w > 0);
+        CHECK(x.find(Hit::FeedbackKind, 0).w > 0); // opens where the answer is
         shot("sent");
         x.ui.close_panel();
         x.settle();

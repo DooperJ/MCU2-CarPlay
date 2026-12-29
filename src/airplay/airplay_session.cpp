@@ -41,11 +41,12 @@ void AirPlayServer::update_bluetooth_id(const std::string& address) {
     if (!address.empty()) cfg_.bluetooth_id = address;
 }
 
-void AirPlayServer::configure_display(PhysicalSizeMm size, int fps, bool hevc) {
+void AirPlayServer::configure_display(PhysicalSizeMm size, int fps, bool hevc, DockPosition dock) {
     cfg_.width_mm = size.w;
     cfg_.height_mm = size.h;
     cfg_.fps = fps;
     cfg_.hevc = hevc;
+    cfg_.dock = dock;
 }
 
 bool AirPlayServer::start_listening() {
@@ -361,19 +362,15 @@ PlistValue AirPlayServer::build_info_plist() const {
     // Display entry with viewAreas (card + maximized)
     PlistValue areas = PlistValue::make_array();
     for (const auto& va : cfg_.view_areas) {
-        PlistValue safe = PlistValue::make_dict();
-        safe.set("widthPixels", PlistValue::make_int(va.width));
-        safe.set("heightPixels", PlistValue::make_int(va.height - va.safe_top));
-        safe.set("originXPixels", PlistValue::make_int(va.origin_x));
-        safe.set("originYPixels", PlistValue::make_int(va.origin_y + va.safe_top));
-        safe.set("drawUIOutsideSafeArea", PlistValue::make_bool(true));
-
         PlistValue a = PlistValue::make_dict();
         a.set("widthPixels", PlistValue::make_int(va.width));
         a.set("heightPixels", PlistValue::make_int(va.height));
         a.set("originXPixels", PlistValue::make_int(va.origin_x));
         a.set("originYPixels", PlistValue::make_int(va.origin_y));
-        a.set("safeArea", std::move(safe));
+        // No safeArea: together with cornerMasks the phone refuses the session.
+        if (cfg_.dock != DockPosition::Auto) {
+            a.set("viewAreaStatusBarEdge", PlistValue::make_int(static_cast<int>(cfg_.dock)));
+        }
         areas.array_val.push_back(std::move(a));
     }
 
@@ -388,6 +385,10 @@ PlistValue AirPlayServer::build_info_plist() const {
     disp.set("features", PlistValue::make_int(0x0a)); // high-fidelity touch + knobs
     disp.set("primaryInputDevice", PlistValue::make_int(1)); // touchscreen
     disp.set("viewAreas", std::move(areas));
+    // "The car shapes the corners itself". Without it the phone rounds them, and keeps apps a few pixels
+    // away from the edge where a view area ends inside the canvas, like the card's right one.
+    // Not among the enabledFeatures of SETUP: then it would also send us the masks, which we do not need.
+    disp.set("cornerMasks", PlistValue::make_bool(true));
     disp.set("initialViewArea", PlistValue::make_int(cfg_.initial_view_area));
     if (cfg_.view_areas.size() > 1) {
         disp.set("viewAreaTransitionControl", PlistValue::make_bool(true));
@@ -438,8 +439,8 @@ PlistValue AirPlayServer::build_info_plist() const {
 
 RtspResponse AirPlayServer::handle_info() {
     Bytes body = bplist_encode(build_info_plist());
-    LOGI(kTag, "GET /info -> %zuB (%dx%d@%dfps, %zu viewAreas)",
-         body.size(), cfg_.width_pixels, cfg_.height_pixels, cfg_.fps, cfg_.view_areas.size());
+    LOGI(kTag, "GET /info -> %zuB (%dx%d@%dfps, %zu viewAreas, dock=%d, cornerMasks)", body.size(),
+         cfg_.width_pixels, cfg_.height_pixels, cfg_.fps, cfg_.view_areas.size(), static_cast<int>(cfg_.dock));
     return RtspResponse{"", 200, "", {{"Content-Type", kMimePlist}}, std::move(body)};
 }
 

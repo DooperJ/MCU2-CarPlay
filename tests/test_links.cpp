@@ -399,7 +399,7 @@ void test_wireless_session() {
     std::shared_ptr<IapTunnel> tunnel;
     cbs.on_iap_tunnel = [&](std::shared_ptr<IapTunnel> t) { std::lock_guard<std::mutex> lk(tunnel_mu); tunnel = std::move(t); };
     AirPlayServer srv(net, mfi, store, cfg, cbs), wired(other_net, mfi, store, cfg, hub.callbacks_for(LinkKind::Wired));
-    srv.configure_display(display_size_mm(5), 30, false);
+    srv.configure_display(display_size_mm(5), 30, false, DockPosition::Auto);
     net.set_tick([&] { srv.poll_timers(now_ms()); }, 5);
     net.start();
     CHECK(on_io<bool>(net, [&] { return srv.start_listening(); }));

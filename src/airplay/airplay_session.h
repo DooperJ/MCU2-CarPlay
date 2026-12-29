@@ -28,7 +28,6 @@ struct AirPlayViewArea {
     int height = 0;
     int origin_x = 0;
     int origin_y = 0;
-    int safe_top = 0; // covered by the car: pictures may go there, controls may not
 };
 
 struct AirPlayServerConfig {
@@ -46,9 +45,11 @@ struct AirPlayServerConfig {
     int fps = 60;
     bool hevc = true;
     bool microphone = true;
+    DockPosition dock = DockPosition::Auto;
+    // Even numbers only: the phone ends the session over an odd one.
     std::vector<AirPlayViewArea> view_areas = {
         {kViewAreas[0].w, kViewAreas[0].h, 0, 0},
-        {kViewAreas[1].w, kViewAreas[1].h, 0, 0, kStatusBarHeight},
+        {kViewAreas[1].w, kViewAreas[1].h, 0, 0},
         {kViewAreas[2].w, kViewAreas[2].h, 0, 0},
     };
     int initial_view_area = kViewAreaCard;
@@ -99,7 +100,7 @@ public:
     // and this CarPlay receiver are one car, and so where to put a call.
     void update_bluetooth_id(const std::string& address);
     // Display options are part of /info, so they take effect with the next session.
-    void configure_display(PhysicalSizeMm size, int fps, bool hevc);
+    void configure_display(PhysicalSizeMm size, int fps, bool hevc, DockPosition dock);
     PlistValue build_info_plist() const;
 
     // Thread-safe controls (marshal onto the I/O thread)

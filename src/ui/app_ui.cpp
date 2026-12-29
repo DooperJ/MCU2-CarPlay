@@ -211,17 +211,21 @@ void AppUi::show_notice(std::string text) {
 void AppUi::open_panel() {
     std::lock_guard<std::mutex> lk(mu_);
     if (panel_open_) return;
+    open_locked();
+    touching_ = dragging_ = false;
+    pressed_ = Hit::None;
+}
+
+void AppUi::open_locked() {
     panel_open_ = true;
     draft_ = saved_;
     scroll_ = 0;
-    advanced_open_ = false;
     status_open_ = false;
-    reset_feedback_locked();
     expanded_.clear();
     confirm_ = Hit::None;
     notice_.clear();
-    touching_ = dragging_ = false;
-    pressed_ = Hit::None;
+    // Over a picture it is mostly the picture that is wanted different; without one, a connection.
+    tab_ = reset_feedback_locked() ? Tab::More : session_active_ ? Tab::Picture : Tab::Connection;
 }
 
 void AppUi::feedback_done(const FeedbackResult& r) {
@@ -229,19 +233,19 @@ void AppUi::feedback_done(const FeedbackResult& r) {
     if (report_ != Report::Sending) return;
     report_ = r.ok ? Report::Taken : Report::Failed;
     report_result_ = r;
-    feedback_seen_ = panel_open_;
+    feedback_seen_ = panel_open_ && tab_ == Tab::More;
 }
 
 // The drawer opens: a report on its way, and an answer nobody has seen, stay.
-void AppUi::reset_feedback_locked() {
-    if (report_ == Report::Sending) return;
+bool AppUi::reset_feedback_locked() {
+    if (report_ == Report::Sending) return false;
     if (report_ != Report::Choosing && !feedback_seen_) { // show it now
         feedback_seen_ = true;
-        return;
+        return true;
     }
-    feedback_open_ = false;
     feedback_kind_ = -1;
     report_ = Report::Choosing;
+    return false;
 }
 
 void AppUi::close_panel() {
@@ -368,7 +372,7 @@ void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
     bool full_on = false, full = false;
     Settings apply_settings;
     PairedPhone forget;
-    bool pair_on = false;
+    bool pair_on = false, at_once = false;
     std::string feedback;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -405,15 +409,13 @@ void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
         if (!forgets) confirm_ = Hit::None;
         switch (pressed) {
             case Hit::None: break;
-            case Hit::OpenSettings:
-                panel_open_ = true;
-                draft_ = saved_;
+            case Hit::OpenSettings: open_locked(); break;
+            case Hit::Tab:
+                if (tab_ == static_cast<Tab>(index)) break;
+                tab_ = static_cast<Tab>(index);
                 scroll_ = 0;
-                advanced_open_ = false;
-                status_open_ = false;
-                reset_feedback_locked();
                 expanded_.clear();
-                notice_.clear();
+                if (tab_ == Tab::More && report_ != Report::Sending) feedback_seen_ = true;
                 break;
             case Hit::Done: close_locked(); break;
             case Hit::CloseNote: slow_wifi_closed_ = slow_wifi_; break;
@@ -451,22 +453,23 @@ void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
                 todo = Todo::Connect;
                 break;
             case Hit::Size: draft_.size_level = index; break;
+            case Hit::Dock: draft_.dock = static_cast<DockPosition>(index); break;
             case Hit::Fps: draft_.fps = index; break;
             case Hit::Codec: draft_.hevc = index == 1; break;
-            case Hit::ToggleAdvanced:
-                advanced_open_ = !advanced_open_;
-                if (advanced_open_) scroll_to_ = ScrollTo::Advanced;
+            case Hit::ReverseRestore: // switches: at once, nothing is interrupted
+            case Hit::BgRender:
+            case Hit::MediaPanel: {
+                bool Settings::*const which = pressed == Hit::ReverseRestore ? &Settings::reverse_restore
+                                              : pressed == Hit::BgRender ? &Settings::bg_render : &Settings::media_panel;
+                apply_settings = saved_; // without what still waits for "save"
+                apply_settings.*which = draft_.*which = index == 1;
+                at_once = true;
+                todo = Todo::Apply;
                 break;
-            case Hit::ReverseRestore: draft_.reverse_restore = index == 1; break;
-            case Hit::BgRender: draft_.bg_render = index == 1; break;
-            case Hit::MediaPanel: draft_.media_panel = index == 1; break;
+            }
             case Hit::ToggleStatus:
                 status_open_ = !status_open_;
                 if (status_open_) scroll_to_ = ScrollTo::Status; // the details open below the fold
-                break;
-            case Hit::ToggleFeedback:
-                feedback_open_ = !feedback_open_;
-                if (feedback_open_) scroll_to_ = ScrollTo::End;
                 break;
             case Hit::FeedbackKind:
                 if (report_ == Report::Sending) break;
@@ -524,8 +527,8 @@ void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
                 break;
             }
         }
-        if ((pressed >= Hit::Connection && pressed <= Hit::Codec) ||
-            pressed == Hit::ReverseRestore || pressed == Hit::BgRender || pressed == Hit::MediaPanel) {
+        if ((pressed >= Hit::Connection && pressed <= Hit::Codec) || at_once ||
+            pressed == Hit::Tab) {
             notice_.clear();
         }
     }
@@ -546,6 +549,15 @@ void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
         if (r == ApplyResult::Failed) {
             notice_ = "保存失败，请再试一次";
             notice_until_ = now + kNoticeMs;
+            if (at_once) {
+                draft_.reverse_restore = saved_.reverse_restore;
+                draft_.bg_render = saved_.bg_render;
+                draft_.media_panel = saved_.media_panel;
+            }
+            return;
+        }
+        if (at_once) {
+            saved_ = apply_settings;
             return;
         }
         const bool wireless_on = saved_.connection == ConnectionMode::WiredOnly &&
@@ -584,16 +596,16 @@ AppUi::PanelView AppUi::panel_view_locked(int w, int h, uint64_t now) const {
     v.pressed = pressed_;
     v.pressed_index = pressed_index_;
     v.scroll = static_cast<int>(std::lround(scroll_));
-    v.advanced_open = advanced_open_;
+    v.tab = tab_;
     v.status_open = status_open_;
     v.feedback_offered = static_cast<bool>(actions_.send_feedback);
-    v.feedback_open = feedback_open_;
     v.feedback_kind = feedback_kind_;
     v.report = report_;
     v.report_result = report_result_;
     v.wireless = wireless_;
     v.session = session_link_;
-    v.can_apply = draft_ != saved_ && (!in_call_ || !interrupts_locked());
+    v.changed = draft_ != saved_;
+    v.can_apply = v.changed && (!in_call_ || !interrupts_locked());
     v.hint = hint_locked(now);
     v.full_available = full_available_;
     v.status.push_back({"状态", session_active_ ? "已连接" : (phone_connected_locked() ? "正在连接" : "未连接")});
@@ -604,7 +616,6 @@ AppUi::PanelView AppUi::panel_view_locked(int w, int h, uint64_t now) const {
         v.status.push_back({"帧率", "最高 " + std::to_string(session_fps_) + " 帧"});
         v.status.push_back({"视频编码", session_codec_.empty() ? "—" : session_codec_});
     }
-    v.status.push_back({"软件版本", CARPLAY_VERSION});
     return v;
 }
 
@@ -619,11 +630,10 @@ AppUi::Frame AppUi::prepare(int win_w, int win_h, bool has_video, uint64_t now) 
     }
     const bool settled = now - size_since_ >= kResizeSettleMs;
 
-    const float inset = static_cast<float>(top_inset(win_w, win_h)); // the car's status bar lies there
     const float margin = std::clamp(win_h * 0.02f, 10.0f, 24.0f);
     const int panel_w = static_cast<int>(std::min(std::clamp(win_w * 0.42f, 480.0f, 560.0f),
                                                   win_w - 2 * margin));
-    const int panel_h = static_cast<int>(win_h - inset - 2 * margin);
+    const int panel_h = static_cast<int>(win_h - 2 * margin);
 
     PageView page;
     PanelView panel;
@@ -680,7 +690,7 @@ AppUi::Frame AppUi::prepare(int win_w, int win_h, bool has_video, uint64_t now) 
             out.alert_changed = true;
         }
         out.alert = &alert_canvas_;
-        out.alert_rect = {std::round((win_w - alert_canvas_.width()) / 2.0f), std::round(inset + margin * 1.5f),
+        out.alert_rect = {std::round((win_w - alert_canvas_.width()) / 2.0f), std::round(margin * 1.5f),
                           static_cast<float>(alert_canvas_.width()), static_cast<float>(alert_canvas_.height())};
     } else if (!drawn_alert_.empty()) {
         drawn_alert_.clear();
@@ -742,13 +752,9 @@ AppUi::Frame AppUi::prepare(int win_w, int win_h, bool has_video, uint64_t now) 
         body_rect_ = layout.body;
         content_h_ = layout.content_h;
         const float max_scroll = std::max(0.0f, content_h_ - body_rect_.h);
-        if (scroll_to_ == ScrollTo::End && panel.feedback_open) {
-            scroll_ = max_scroll;
-        } else if ((scroll_to_ == ScrollTo::Phone && layout.phone_bottom > 0) ||
-                   (scroll_to_ == ScrollTo::Advanced && panel.advanced_open) ||
-                   (scroll_to_ == ScrollTo::Status && panel.status_open)) {
-            const float bottom = scroll_to_ == ScrollTo::Phone ? layout.phone_bottom
-                               : scroll_to_ == ScrollTo::Advanced ? layout.advanced_bottom : layout.status_bottom;
+        if ((scroll_to_ == ScrollTo::Phone && layout.phone_bottom > 0) ||
+            (scroll_to_ == ScrollTo::Status && panel.status_open)) {
+            const float bottom = scroll_to_ == ScrollTo::Phone ? layout.phone_bottom : layout.status_bottom;
             scroll_ = std::max(scroll_, scroll_ + bottom - body_rect_.bottom());
         }
         scroll_ = std::clamp(scroll_, 0.0f, max_scroll);
@@ -757,7 +763,7 @@ AppUi::Frame AppUi::prepare(int win_w, int win_h, bool has_video, uint64_t now) 
     const float e = ease_out(panel_pos_);
     out.dim = 0.45f * e;
     out.panel = &panel_canvas_;
-    out.panel_rect = {std::round(win_w - (panel_canvas_.width() + margin) * e), std::round(inset + margin),
+    out.panel_rect = {std::round(win_w - (panel_canvas_.width() + margin) * e), std::round(margin),
                       static_cast<float>(panel_canvas_.width()), static_cast<float>(panel_canvas_.height())};
     std::lock_guard<std::mutex> lk(mu_);
     panel_rect_ = out.panel_rect;
@@ -1110,7 +1116,7 @@ std::vector<AppUi::HitBox> AppUi::draw_page(const PageView& v, std::vector<Dot>&
     }
     const float icon = fs, pad = bh * 0.42f, gap = fs * 0.5f;
     const float bw = pad * 2 + icon + gap + font_.measure("设置", fs);
-    const RectF btn{w - bw - 32 * s, top_inset(v.w, v.h) + 32 * s, bw, bh};
+    const RectF btn{w - bw - 32 * s, 32 * s, bw, bh};
     const Color fill = kButton;
     c.round_rect(btn, bh / 2, fill);
     c.round_rect_stroke(btn, bh / 2, 1.5f, kText.alpha(0.10f));
@@ -1158,31 +1164,51 @@ AppUi::PanelLayout AppUi::draw_panel(const PanelView& v) {
     c.round_rect_stroke({0, 0, w, h}, 34 * u, 1.5f, kText.alpha(0.09f));
 
     // Header
-    const float head_h = 104 * u;
-    c.text(font_, "投屏设置", pad, head_h / 2 + 13 * u, 35 * u, kText, true);
-    const RectF done{w - pad - 104 * u, (head_h - 60 * u) / 2, 104 * u, 60 * u};
+    const float title_h = 100 * u, tabs_h = 60 * u, head_h = title_h + tabs_h + 22 * u;
+    c.text(font_, "投屏设置", pad, title_h / 2 + 13 * u, 35 * u, kText, true);
+    const RectF done{w - pad - 104 * u, (title_h - 60 * u) / 2, 104 * u, 60 * u};
     c.round_rect(done, done.h / 2, pressed(Hit::Done, 0) ? kTilePressed : kTile);
-    c.text(font_, "完成", done.cx(), done.cy() + 9 * u, 25 * u, kText, false, Canvas::Align::Center);
+    c.text(font_, "关闭", done.cx(), done.cy() + 9 * u, 25 * u, kText, false, Canvas::Align::Center);
     hits.push_back({done.inset(-10 * u), Hit::Done, 0, false});
 
-    // Footer
-    const float foot_h = 158 * u;
-    const RectF apply{pad, h - pad - 78 * u, inner, 78 * u};
-    c.line(0, h - foot_h, w, h - foot_h, 1.5f, kLine);
-    if (v.can_apply) {
-        const float dim = pressed(Hit::Apply, 0) ? 0.80f : 1.0f;
-        c.round_rect(apply, 22 * u, {kAccentFrom.r * dim, kAccentFrom.g * dim, kAccentFrom.b * dim, 1},
-                     {kAccentTo.r * dim, kAccentTo.g * dim, kAccentTo.b * dim, 1});
-    } else {
-        c.round_rect(apply, 22 * u, kTile);
+    // Several short words side by side, one of them chosen.
+    const auto segments = [&](const RectF& r, const Color& back, float size, Hit id, bool scrolls, int chosen_value,
+                              std::initializer_list<std::pair<int, const char*>> items) {
+        c.round_rect(r, r.h / 2, back);
+        const float gap = 5 * u, sw = (r.w - 2 * gap) / items.size();
+        float x = r.x + gap;
+        for (const auto& [value, name] : items) {
+            const RectF b{x, r.y + gap, sw, r.h - 2 * gap};
+            const bool on = value == chosen_value;
+            if (on) c.round_rect(b, b.h / 2, kAccentFrom, kAccentTo);
+            else if (pressed(id, value)) c.round_rect(b, b.h / 2, kTilePressed);
+            c.text(font_, name, b.cx(), b.cy() + size * 0.36f, size, on ? kText : kTextDim, false, Canvas::Align::Center);
+            hits.push_back({{b.x, r.y, b.w, r.h}, id, value, scrolls});
+            x += sw;
+        }
+    };
+    segments({pad, title_h, inner, tabs_h}, kTileInset, 25 * u, Hit::Tab, false, static_cast<int>(v.tab),
+             {{static_cast<int>(Tab::Connection), "连接"}, {static_cast<int>(Tab::Picture), "画面"},
+              {static_cast<int>(Tab::More), "更多"}});
+
+    // Footer: only while there is something to save or to say.
+    const float foot_h = v.changed ? 142 * u : !v.hint.empty() ? 62 * u : 0;
+    if (foot_h > 0) {
+        c.line(0, h - foot_h, w, h - foot_h, 1.5f, kLine);
+        c.text(font_, v.hint, w / 2, h - foot_h + 36 * u, 20 * u, kTextDim, false, Canvas::Align::Center);
     }
-    c.text(font_, "保存并应用", apply.cx(), apply.cy() + 10 * u, 28 * u,
-           v.can_apply ? kText : kText.alpha(0.35f), v.can_apply, Canvas::Align::Center);
-    hits.push_back({apply, Hit::Apply, 0, false});
-    c.text(font_, v.hint, w / 2, h - foot_h + 34 * u, 20 * u, kTextDim, false, Canvas::Align::Center);
+    if (v.changed) {
+        const RectF apply{pad, h - 88 * u, inner, 66 * u};
+        if (!v.can_apply) c.round_rect(apply, apply.h / 2, kTile);
+        else if (pressed(Hit::Apply, 0)) c.round_rect(apply, apply.h / 2, kAccentTo);
+        else c.round_rect(apply, apply.h / 2, kAccentFrom, kAccentTo);
+        c.text(font_, "保存并应用", apply.cx(), apply.cy() + 9 * u, 26 * u, v.can_apply ? kText : kTextOff, v.can_apply,
+               Canvas::Align::Center);
+        hits.push_back({apply, Hit::Apply, 0, false});
+    }
 
     // Body
-    body = {0, head_h, w, h - head_h - foot_h - 1};
+    body = {0, head_h, w, h - head_h - std::max(foot_h, 16 * u) - 1};
     c.set_clip(body);
     const float top = body.y - v.scroll;
     float y = top + 2 * u;
@@ -1200,297 +1226,324 @@ AppUi::PanelLayout AppUi::draw_panel(const PanelView& v) {
         hits.push_back({r, id, index, true});
     };
 
-    const auto pair = [&](float x, float width, bool inset, Hit id, const int (&values)[2], bool first_on,
-                          const char* const (&names)[2], const char* const (&notes)[2]) {
-        const float k = (inset ? 0.93f : 1.0f) * u, gap = 12 * k, tw = (width - gap) / 2;
-        for (int i = 0; i < 2; ++i) {
-            const bool on = first_on == (i == 0);
-            const RectF r{x + i * (tw + gap), y, tw, 88 * k};
-            c.round_rect(r, 18 * k, pressed(id, values[i]) ? kTilePressed : inset ? kTileInset : kTile);
-            if (on) {
-                c.round_rect(r, 18 * k, kAccentTo.alpha(0.42f));
-                c.round_rect_stroke(r, 18 * k, 2.5f * u, kAccent);
-            } else if (inset) {
-                c.round_rect_stroke(r, 18 * k, 1.2f * u, kText.alpha(0.08f));
-            }
-            hits.push_back({r, id, values[i], true});
-            c.text(font_, names[i], r.cx(), r.y + 39 * k, 26 * k, kText, false, Canvas::Align::Center);
-            c.text(font_, notes[i], r.cx(), r.y + 69 * k, 18 * k, on ? kText.alpha(0.75f) : kTextDim, false,
-                   Canvas::Align::Center);
-        }
-        y += 88 * k;
-    };
-    // Takes effect with the tap, unlike everything below.
-    section("全屏显示");
-    {
-        const bool on = v.draft.fullscreen_on;
-        const RectF r{pad, y, inner, (on ? 176 : 88) * u};
-        const RectF head{r.x, r.y, r.w, 88 * u};
-        c.round_rect(r, 18 * u, kTile);
-        if (pressed(Hit::FullscreenOn, on ? 0 : 1)) c.round_rect(head, 18 * u, kTilePressed);
-        c.text(font_, "使用全屏", r.x + 22 * u, r.y + 39 * u, 26 * u, kText);
-        c.text(font_, !v.full_available ? "重启中控屏后可用" : "三指左滑进入，右滑返回卡片", r.x + 22 * u, r.y + 69 * u,
-               18 * u, kTextDim);
-        toggle(c, {r.right() - 98 * u, r.y + 22 * u, 76 * u, 44 * u}, on);
-        hits.push_back({head, Hit::FullscreenOn, on ? 0 : 1, true});
-        if (on) {
-            const int next = v.draft.fullscreen ? 0 : 1;
-            const RectF b{r.x + 16 * u, r.y + 94 * u, r.w - 32 * u, 66 * u};
-            c.round_rect(b, b.h / 2, pressed(Hit::Layout, next) ? kRaisedPressed : kRaised);
-            c.text(font_, next ? "进入全屏" : "返回卡片", b.cx(), b.cy() + 9 * u, 25 * u,
-                   v.full_available ? kText : kTextOff, false, Canvas::Align::Center);
-            hits.push_back({b, Hit::Layout, next, true});
-        }
-        y = r.bottom() + 24 * u;
-    }
-
-    section("连接方式");
-    pair(pad, inner, false, Hit::Connection, {0, 1}, v.draft.connection == ConnectionMode::WiredOnly,
-         {"仅有线", "优先有线"}, {"插数据线才连接", "没插线时自动无线"});
-    y += 12 * u;
     const auto arrow = [&](float right, float cy, bool open) {
         const float ax = right - 34 * u, d = (open ? -5 : 5) * u;
         c.line(ax - 9 * u, cy - d, ax, cy + d, 3 * u, kTextDim);
         c.line(ax, cy + d, ax + 9 * u, cy - d, 3 * u, kTextDim);
     };
-    // While wireless is on, phones are added here: right below the choice, with the guide.
-    const bool pairing = v.wireless.phase == WirelessPhase::Pairing;
-    if (v.wireless.phase != WirelessPhase::Off && v.session != LinkKind::Wireless) {
-        const Steps steps = pairing_steps(v.wireless);
-        const bool guide = pairing || v.guide_open;
-        const float steps_w = inner - 44 * u;
-        const RectF r{pad, y, inner, 72 * u + (guide ? draw_steps(nullptr, steps, 0, 0, steps_w, 21 * u) + 22 * u : 0)};
-        const float bw = 92 * u;
-        const RectF b{r.right() - bw - 16 * u, r.y + 9 * u, bw, 54 * u};
-        c.round_rect(r, 18 * u, kTile);
-        if (guide) c.round_rect_stroke(r, 18 * u, 2.5f * u, kAccent);
-        const bool down = pressed(Hit::PairWireless, pairing ? 0 : 1);
-        if (!pairing && v.guide_open) c.round_rect(b, b.h / 2, down ? kAccentTo : kAccentFrom, kAccentTo);
-        else c.round_rect(b, b.h / 2, down ? kRaisedPressed : kRaised);
-        c.text(font_, pairing ? "取消" : v.guide_open ? "开始" : "添加", b.cx(), b.cy() + 8 * u, 22 * u, kText, false,
-               Canvas::Align::Center);
-        hits.push_back({{b.x - 12 * u, r.y, b.w + 28 * u, 72 * u}, Hit::PairWireless, pairing ? 0 : 1, true});
-        // The phone on the cable is the one most likely meant.
-        const bool this_phone = v.session == LinkKind::Wired &&
-                                std::any_of(v.phones.begin(), v.phones.end(), [&](const PairedPhone& p) {
-                                    return p.wired_id == v.wired_in_use && p.wireless_id.empty();
-                                });
-        c.text(font_, pairing ? (v.wireless.issue == WirelessIssue::BluetoothStarting ? "等待蓝牙服务…" : v.wireless.passkey.empty() ? "正在等待手机…" : "配对码 " + v.wireless.passkey)
-                              : this_phone ? "让这台手机也能无线连接" : "添加无线手机",
-               r.x + 22 * u, r.y + 44 * u, 24 * u, kText);
-        if (guide) draw_steps(&c, steps, r.x + 22 * u, r.y + 74 * u, steps_w, 21 * u);
-        y = r.bottom();
-    } else if (v.draft.connection == ConnectionMode::PreferWired && v.session != LinkKind::Wireless) {
-        c.text(font_, "保存后，可以在这里添加无线手机", pad, y + 20 * u, 20 * u, kTextDim);
-        y += 26 * u;
-    }
-    y += 24 * u;
-
-    section("显示大小");
-    {
-        static const char* kNames[kDisplaySizeLevels] = {"最大", "较大", "适中", "较小", "最小"};
-        const float gap = 10 * u, tw = (inner - gap * (kDisplaySizeLevels - 1)) / kDisplaySizeLevels;
-        for (int i = 0; i < kDisplaySizeLevels; ++i) {
-            const bool on = v.draft.size_level == i + 1;
-            const RectF r{pad + i * (tw + gap), y, tw, 112 * u};
-            tile(r, on, Hit::Size, i + 1);
-            const float g = (44 - i * 7) * u;
-            c.round_rect({r.cx() - g / 2, r.y + 42 * u - g / 2, g, g}, g * 0.26f, on ? kText : kText.alpha(0.42f));
-            c.text(font_, kNames[i], r.cx(), r.bottom() - 17 * u, 20 * u, on ? kText : kTextDim, false,
-                   Canvas::Align::Center);
-        }
-        y += (112 + 24) * u;
-    }
-
-    const auto fold_card = [&](const char* title, bool open, float open_h, const std::string& summary,
-                               const Color& summary_color, Hit id) {
-        const RectF r{pad, y, inner, 72 * u + (open ? open_h : 0)};
-        const RectF head{pad, y, inner, 72 * u};
-        c.round_rect(r, 18 * u, kTile);
-        if (pressed(id, 0)) c.round_rect(head, 18 * u, kTilePressed);
-        c.text(font_, title, r.x + 22 * u, head.cy() + 8 * u, 24 * u, kText);
-        if (!open) {
-            c.text(font_, summary, r.right() - 62 * u, head.cy() + 7 * u, 21 * u, summary_color, false,
-                   Canvas::Align::Right);
-        }
-        arrow(r.right(), head.cy(), open);
-        hits.push_back({head, id, 0, true});
-        return r;
+    // A row of a card, to be switched on and off as a whole.
+    const auto switch_row = [&](const RectF& r, const char* title, const char* note, bool on, Hit id) {
+        if (pressed(id, on ? 0 : 1)) c.round_rect(r, 18 * u, kTilePressed);
+        c.text(font_, title, r.x + 22 * u, r.y + 39 * u, 25 * u, kText);
+        c.text(font_, note, r.x + 22 * u, r.y + 68 * u, 18 * u, kTextDim);
+        toggle(c, {r.right() - 98 * u, r.cy() - 22 * u, 76 * u, 44 * u}, on);
+        hits.push_back({r, id, on ? 0 : 1, true});
     };
-    section("画面帧率");
-    pair(pad, inner, false, Hit::Fps, {60, 30}, v.draft.fps == 60, {"60 帧", "30 帧"}, {"更流畅", "更省资源"});
-    y += 24 * u;
-    section("视频编码");
-    pair(pad, inner, false, Hit::Codec, {0, 1}, !v.draft.hevc, {"H.264", "H.265"}, {"推荐", "实验"});
-    y += 24 * u;
 
-    section("已配对手机");
-    if (v.phones.empty()) {
-        const RectF r{pad, y, inner, 72 * u};
-        c.round_rect(r, 18 * u, kTile);
-        c.text(font_, "还没有配对过手机", r.x + 22 * u, r.cy() + 8 * u, 23 * u, kTextDim);
-        y += 72 * u;
-    }
-    for (size_t i = 0; i < v.phones.size(); ++i) {
-        const PairedPhone& p = v.phones[i];
-        const int index = static_cast<int>(i);
-        const bool wired = !p.wired_id.empty(), wireless = !p.wireless_id.empty();
-        const bool open = phone_key(p) == v.expanded;
-        const bool wired_used = wired && p.wired_id == v.wired_in_use;
-        const bool wireless_used = wireless && p.wireless_id == v.wireless_in_use;
-        const bool running = (v.session == LinkKind::Wired && wired_used) ||
-                             (v.session == LinkKind::Wireless && wireless_used);
-
-        // What can be forgotten, and what to say about it.
-        struct Button { Hit id; const char* label; };
-        std::vector<Button> buttons;
-        const Forgettable can = forgettable(p, v.wired_in_use, v.wireless_in_use);
-        if (can.wired) buttons.push_back({Hit::ForgetWired, wireless ? "仅忘记有线" : "忘记"});
-        if (can.wireless) buttons.push_back({Hit::ForgetWireless, wired ? "仅忘记无线" : "忘记"});
-        if (can.wired && can.wireless) buttons.push_back({Hit::ForgetAll, "全部忘记"});
-        // Always one line below the buttons: they must not move away under a finger that taps twice.
-        std::string note = "忘记后，要重新配对才能再连接";
-        if (open && v.confirm == Hit::ForgetWired) note = "再点一次确认。以后插线要重新点“信任”";
-        else if (open && v.confirm == Hit::ForgetWireless) note = "再点一次确认。以后要重新添加无线";
-        else if (open && v.confirm == Hit::ForgetAll) note = "再点一次确认。有线和无线都要重新配对";
-        else if (wired_used) note = wireless && can.wireless ? "正插着数据线，拔线后才能忘记有线" : "正插着数据线，拔线后才能忘记";
-        else if (wireless_used) note = wired ? "正在无线连接，断开后才能忘记无线" : "正在无线连接，断开后才能忘记";
-
-        const float head_h = 84 * u, line = 28 * u, button_h = 60 * u;
-        const auto lines = open ? wrap(font_, note, 19 * u, inner - 44 * u) : std::vector<std::string>();
-        const float note_h = line * lines.size(), between = !lines.empty() && !buttons.empty() ? 8 * u : 0;
-        const float open_h = note_h + between + (buttons.empty() ? 0 : button_h) + 18 * u;
-        const RectF r{pad, y, inner, head_h + (open ? open_h : 0)}, head{pad, y, inner, head_h};
-        c.round_rect(r, 18 * u, kTile);
-        if (pressed(Hit::TogglePhone, index)) c.round_rect(head, 18 * u, kTilePressed);
-        hits.push_back({head, Hit::TogglePhone, index, true});
-        arrow(r.right(), head.cy(), open);
-        float right = r.right() - 62 * u;
-        if (running) {
-            c.text(font_, "正在使用", right, head.cy() + 7 * u, 20 * u, kAccent, false, Canvas::Align::Right);
-            right -= font_.measure("正在使用", 20 * u) + 14 * u;
-        }
-        c.text(font_, font_.fit(display_name(p.name), 25 * u, right - r.x - 22 * u), r.x + 22 * u, r.y + 38 * u, 25 * u, kText);
-        std::string links = wired && wireless ? "数据线 · 无线" : wired ? "数据线" : "无线";
-        if (p.name.empty()) links += " · 连接一次后显示名称";
-        c.text(font_, links, r.x + 22 * u, r.y + 67 * u, 18 * u, kTextDim);
-        if (open) {
-            float ly = r.y + head_h;
-            const float gap = 10 * u, n = static_cast<float>(buttons.size());
-            const float bw = (inner - 44 * u - gap * (n - 1)) / std::max(n, 1.0f);
-            for (size_t k = 0; k < buttons.size(); ++k) {
-                const RectF b{r.x + 22 * u + k * (bw + gap), ly, bw, button_h};
-                const bool confirm = v.confirm == buttons[k].id;
-                c.round_rect(b, 16 * u, confirm ? kRed : pressed(buttons[k].id, index) ? kRaisedPressed : kRaised);
-                c.text(font_, confirm ? "确认忘记" : buttons[k].label, b.cx(), b.cy() + 8 * u, 21 * u, kText, false,
-                       Canvas::Align::Center);
-                hits.push_back({b, buttons[k].id, index, true});
-            }
-            ly += (buttons.empty() ? 0 : button_h) + between;
-            for (const auto& l : lines) {
-                c.text(font_, l, r.x + 22 * u, ly + 19 * u, 19 * u, v.confirm != Hit::None ? kText : kTextDim);
-                ly += line;
-            }
-            out.phone_bottom = r.bottom() + 10 * u;
-        }
-        y = r.bottom() + 10 * u;
-    }
-    y += 14 * u;
-
-    {
-        const Settings def;
-        const bool custom = v.draft.bg_render != def.bg_render || v.draft.media_panel != def.media_panel ||
-                            v.draft.reverse_restore != def.reverse_restore;
-        const float label_h = 38 * u, gap = 18 * u;
-        const RectF r = fold_card("高级设置", v.advanced_open, 3 * (label_h + 88 * 0.93f * u + gap) + 4 * u,
-                                  custom ? "已自定义" : "默认", custom ? kAccent : kTextDim, Hit::ToggleAdvanced);
-        if (v.advanced_open) {
-            const float x = r.x + 22 * u, width = r.w - 44 * u;
-            y += 72 * u;
-            const auto option = [&](const char* title, Hit id, const int (&values)[2], bool first_on,
-                                    const char* const (&names)[2], const char* const (&notes)[2]) {
-                c.text(font_, title, x, y + 24 * u, 19 * u, kTextDim);
-                y += label_h;
-                pair(x, width, true, id, values, first_on, names, notes);
-                y += gap;
+    if (v.tab == Tab::Connection) {
+        section("连接方式");
+        {
+            static const struct { ConnectionMode mode; const char *name, *note; } kModes[] = {
+                {ConnectionMode::WiredOnly, "仅有线", "插数据线才连接"},
+                {ConnectionMode::PreferWired, "优先有线", "没插线时自动无线"},
             };
-            option("倒车之后", Hit::ReverseRestore, {1, 0}, v.draft.reverse_restore,
-                   {"自动恢复", "不恢复"}, {"倒车画面关闭后打开", "要自己点图标"});
-            option("收起后的画面", Hit::BgRender, {0, 1}, !v.draft.bg_render,
-                   {"暂停刷新", "保持刷新"}, {"推荐", "展开即最新"});
-            option("手机音乐播放时", Hit::MediaPanel, {1, 0}, v.draft.media_panel,
-                   {"接管车机媒体", "同时播放"}, {"会暂停车机音乐", "方向盘不控制手机"});
-        }
-        y = out.advanced_bottom = r.bottom() + 14 * u;
-    }
-
-    {
-        const float row = 44 * u;
-        const RectF r = fold_card("连接状态", v.status_open, row * v.status.size() + 12 * u, v.status[0].second,
-                                  kTextDim, Hit::ToggleStatus);
-        if (v.status_open) {
-            float ry = r.y + 72 * u;
-            for (const auto& kv : v.status) {
-                c.text(font_, kv.first, r.x + 22 * u, ry + 28 * u, 21 * u, kTextDim);
-                c.text(font_, font_.fit(kv.second, 21 * u, inner * 0.62f), r.right() - 22 * u, ry + 28 * u,
-                       21 * u, kText, false, Canvas::Align::Right);
-                ry += row;
+            const float gap = 12 * u, tw = (inner - gap) / 2;
+            for (int i = 0; i < 2; ++i) {
+                const bool on = v.draft.connection == kModes[i].mode;
+                const RectF r{pad + i * (tw + gap), y, tw, 88 * u};
+                tile(r, on, Hit::Connection, i);
+                c.text(font_, kModes[i].name, r.cx(), r.y + 39 * u, 26 * u, kText, false, Canvas::Align::Center);
+                c.text(font_, kModes[i].note, r.cx(), r.y + 69 * u, 18 * u, on ? kText.alpha(0.75f) : kTextDim, false,
+                       Canvas::Align::Center);
             }
+            y += (88 + 12) * u;
         }
-        y = out.status_bottom = r.bottom() + 14 * u;
-    }
-
-    if (v.feedback_offered) {
-        const float tile_h = 66 * u, gap = 12 * u, line = 28 * u, button_h = 70 * u;
-        const bool sending = v.report == Report::Sending, taken = v.report == Report::Taken;
-        const bool refused = v.report == Report::Failed && v.report_result.refused != FeedbackResult::Refused::No;
-        const RectF r = fold_card("问题反馈", v.feedback_open, 2 * tile_h + gap + 2 * line + button_h + 62 * u,
-                                  sending ? "正在上传" : "", kTextDim, Hit::ToggleFeedback);
-        if (v.feedback_open) {
-            const float x = r.x + 22 * u, width = r.w - 44 * u, tw = (width - 2 * gap) / 3;
-            float ry = r.y + 76 * u;
-            for (int i = 0; i < kFeedbackKindCount; ++i) {
-                const RectF t{x + (i % 3) * (tw + gap), ry + (i / 3) * (tile_h + gap), tw, tile_h};
-                c.round_rect(t, 16 * u, pressed(Hit::FeedbackKind, i) && !sending ? kTilePressed : kTileInset);
-                if (i == v.feedback_kind) chosen(c, t, 16 * u, u);
-                else c.round_rect_stroke(t, 16 * u, 1.2f * u, kText.alpha(0.08f));
-                c.text(font_, kFeedbackKinds[i].label, t.cx(), t.cy() + 8 * u, 23 * u, kText, false, Canvas::Align::Center);
-                hits.push_back({t, Hit::FeedbackKind, i, true});
-            }
-            ry += 2 * tile_h + gap + 14 * u;
-
-            std::string first = "上传时会收集最近 30 分钟的运行日志，", second = "包含手机名称和连接记录，用于排查问题";
-            Color color = kTextDim;
-            if (taken) {
-                using Log = FeedbackResult::Log;
-                first = "反馈已收到，编号 " + v.report_result.number;
-                second = v.report_result.log == Log::Sent ? "谢谢，追问进展时请提供这个编号"
-                       : v.report_result.log == Log::Full ? "今天的日志名额已满，这次只提交了问题类型"
-                                                         : "日志没有传上去，这次只提交了问题类型";
-                color = kGreen;
-            } else if (refused) {
-                first = v.report_result.refused == FeedbackResult::Refused::Car ? "今天已经反馈过了" : "今天的反馈已满";
-                second = v.report_result.refused == FeedbackResult::Refused::Car ? "每台车每天可以反馈一次，请明天再试" : "请明天再试";
-                color = kAmber;
-            } else if (v.report == Report::Failed) {
-                first = "暂时传不上去";
-                second = "请检查车机网络，稍后再试";
-                color = kAmber;
-            }
-            c.text(font_, first, x, ry + 20 * u, 19 * u, color);
-            c.text(font_, second, x, ry + line + 20 * u, 19 * u, kTextDim);
-            ry += 2 * line + 14 * u;
-
-            const RectF b{x, ry, width, button_h};
-            const bool can = v.feedback_kind >= 0 && !sending && !taken && !refused;
-            if (!can) c.round_rect(b, b.h / 2, kTileInset);
-            else if (pressed(Hit::SendFeedback, 0)) c.round_rect(b, b.h / 2, kAccentTo);
-            else c.round_rect(b, b.h / 2, kAccentFrom, kAccentTo);
-            c.text(font_, sending ? "正在上传…" : taken ? "已提交" : refused ? "明天再试" : v.feedback_kind < 0 ? "请先选择问题类型" : "确认上传",
-                   b.cx(), b.cy() + 9 * u, 25 * u, can ? kText : kTextOff, false, Canvas::Align::Center);
-            hits.push_back({b, Hit::SendFeedback, 0, true});
+        // While wireless is on, phones are added here: right below the choice, with the guide.
+        const bool pairing = v.wireless.phase == WirelessPhase::Pairing;
+        if (v.wireless.phase != WirelessPhase::Off && v.session != LinkKind::Wireless) {
+            const Steps steps = pairing_steps(v.wireless);
+            const bool guide = pairing || v.guide_open;
+            const float steps_w = inner - 44 * u;
+            const RectF r{pad, y, inner, 72 * u + (guide ? draw_steps(nullptr, steps, 0, 0, steps_w, 21 * u) + 22 * u : 0)};
+            const float bw = 92 * u;
+            const RectF b{r.right() - bw - 16 * u, r.y + 9 * u, bw, 54 * u};
+            c.round_rect(r, 18 * u, kTile);
+            if (guide) c.round_rect_stroke(r, 18 * u, 2.5f * u, kAccent);
+            const bool down = pressed(Hit::PairWireless, pairing ? 0 : 1);
+            if (!pairing && v.guide_open) c.round_rect(b, b.h / 2, down ? kAccentTo : kAccentFrom, kAccentTo);
+            else c.round_rect(b, b.h / 2, down ? kRaisedPressed : kRaised);
+            c.text(font_, pairing ? "取消" : v.guide_open ? "开始" : "添加", b.cx(), b.cy() + 8 * u, 22 * u, kText, false,
+                   Canvas::Align::Center);
+            hits.push_back({{b.x - 12 * u, r.y, b.w + 28 * u, 72 * u}, Hit::PairWireless, pairing ? 0 : 1, true});
+            // The phone on the cable is the one most likely meant.
+            const bool this_phone = v.session == LinkKind::Wired &&
+                                    std::any_of(v.phones.begin(), v.phones.end(), [&](const PairedPhone& p) {
+                                        return p.wired_id == v.wired_in_use && p.wireless_id.empty();
+                                    });
+            c.text(font_, pairing ? (v.wireless.issue == WirelessIssue::BluetoothStarting ? "等待蓝牙服务…" : v.wireless.passkey.empty() ? "正在等待手机…" : "配对码 " + v.wireless.passkey)
+                                  : this_phone ? "让这台手机也能无线连接" : "添加无线手机",
+                   r.x + 22 * u, r.y + 44 * u, 24 * u, kText);
+            if (guide) draw_steps(&c, steps, r.x + 22 * u, r.y + 74 * u, steps_w, 21 * u);
+            y = r.bottom();
+        } else if (v.draft.connection == ConnectionMode::PreferWired && v.session != LinkKind::Wireless) {
+            c.text(font_, "保存后，可以在这里添加无线手机", pad, y + 20 * u, 20 * u, kTextDim);
+            y += 26 * u;
         }
-        y = r.bottom() + 18 * u;
+        y += 24 * u;
+
+        section("已配对手机");
+        if (v.phones.empty()) {
+            const RectF r{pad, y, inner, 72 * u};
+            c.round_rect(r, 18 * u, kTile);
+            c.text(font_, "还没有配对过手机", r.x + 22 * u, r.cy() + 8 * u, 23 * u, kTextDim);
+            y += 72 * u;
+        }
+        for (size_t i = 0; i < v.phones.size(); ++i) {
+            const PairedPhone& p = v.phones[i];
+            const int index = static_cast<int>(i);
+            const bool wired = !p.wired_id.empty(), wireless = !p.wireless_id.empty();
+            const bool open = phone_key(p) == v.expanded;
+            const bool wired_used = wired && p.wired_id == v.wired_in_use;
+            const bool wireless_used = wireless && p.wireless_id == v.wireless_in_use;
+            const bool running = (v.session == LinkKind::Wired && wired_used) ||
+                                 (v.session == LinkKind::Wireless && wireless_used);
+
+            // What can be forgotten, and what to say about it.
+            struct Button { Hit id; const char* label; };
+            std::vector<Button> buttons;
+            const Forgettable can = forgettable(p, v.wired_in_use, v.wireless_in_use);
+            if (can.wired) buttons.push_back({Hit::ForgetWired, wireless ? "仅忘记有线" : "忘记"});
+            if (can.wireless) buttons.push_back({Hit::ForgetWireless, wired ? "仅忘记无线" : "忘记"});
+            if (can.wired && can.wireless) buttons.push_back({Hit::ForgetAll, "全部忘记"});
+            // Always one line below the buttons: they must not move away under a finger that taps twice.
+            std::string note = "忘记后，要重新配对才能再连接";
+            if (open && v.confirm == Hit::ForgetWired) note = "再点一次确认。以后插线要重新点“信任”";
+            else if (open && v.confirm == Hit::ForgetWireless) note = "再点一次确认。以后要重新添加无线";
+            else if (open && v.confirm == Hit::ForgetAll) note = "再点一次确认。有线和无线都要重新配对";
+            else if (wired_used) note = wireless && can.wireless ? "正插着数据线，拔线后才能忘记有线" : "正插着数据线，拔线后才能忘记";
+            else if (wireless_used) note = wired ? "正在无线连接，断开后才能忘记无线" : "正在无线连接，断开后才能忘记";
+
+            const float head_h = 84 * u, line = 28 * u, button_h = 60 * u;
+            const auto lines = open ? wrap(font_, note, 19 * u, inner - 44 * u) : std::vector<std::string>();
+            const float note_h = line * lines.size(), between = !lines.empty() && !buttons.empty() ? 8 * u : 0;
+            const float open_h = note_h + between + (buttons.empty() ? 0 : button_h) + 18 * u;
+            const RectF r{pad, y, inner, head_h + (open ? open_h : 0)}, head{pad, y, inner, head_h};
+            c.round_rect(r, 18 * u, kTile);
+            if (pressed(Hit::TogglePhone, index)) c.round_rect(head, 18 * u, kTilePressed);
+            hits.push_back({head, Hit::TogglePhone, index, true});
+            arrow(r.right(), head.cy(), open);
+            float right = r.right() - 62 * u;
+            if (running) {
+                c.text(font_, "正在使用", right, head.cy() + 7 * u, 20 * u, kAccent, false, Canvas::Align::Right);
+                right -= font_.measure("正在使用", 20 * u) + 14 * u;
+            }
+            c.text(font_, font_.fit(display_name(p.name), 25 * u, right - r.x - 22 * u), r.x + 22 * u, r.y + 38 * u, 25 * u, kText);
+            std::string links = wired && wireless ? "数据线 · 无线" : wired ? "数据线" : "无线";
+            if (p.name.empty()) links += " · 连接一次后显示名称";
+            c.text(font_, links, r.x + 22 * u, r.y + 67 * u, 18 * u, kTextDim);
+            if (open) {
+                float ly = r.y + head_h;
+                const float gap = 10 * u, n = static_cast<float>(buttons.size());
+                const float bw = (inner - 44 * u - gap * (n - 1)) / std::max(n, 1.0f);
+                for (size_t k = 0; k < buttons.size(); ++k) {
+                    const RectF b{r.x + 22 * u + k * (bw + gap), ly, bw, button_h};
+                    const bool confirm = v.confirm == buttons[k].id;
+                    c.round_rect(b, 16 * u, confirm ? kRed : pressed(buttons[k].id, index) ? kRaisedPressed : kRaised);
+                    c.text(font_, confirm ? "确认忘记" : buttons[k].label, b.cx(), b.cy() + 8 * u, 21 * u, kText, false,
+                           Canvas::Align::Center);
+                    hits.push_back({b, buttons[k].id, index, true});
+                }
+                ly += (buttons.empty() ? 0 : button_h) + between;
+                for (const auto& l : lines) {
+                    c.text(font_, l, r.x + 22 * u, ly + 19 * u, 19 * u, v.confirm != Hit::None ? kText : kTextDim);
+                    ly += line;
+                }
+                out.phone_bottom = r.bottom() + 10 * u;
+            }
+            y = r.bottom() + 10 * u;
+        }
+        y += 14 * u;
+
+        if (v.status.size() == 1) { // not connected: nothing to open
+            const RectF r{pad, y, inner, 72 * u};
+            c.round_rect(r, 18 * u, kTile);
+            c.text(font_, "连接状态", r.x + 22 * u, r.cy() + 8 * u, 24 * u, kText);
+            c.text(font_, v.status[0].second, r.right() - 22 * u, r.cy() + 7 * u, 21 * u, kTextDim, false, Canvas::Align::Right);
+            y = r.bottom() + 14 * u;
+        } else {
+            const float row = 44 * u;
+            const RectF r{pad, y, inner, 72 * u + (v.status_open ? row * v.status.size() + 12 * u : 0)};
+            const RectF head{pad, y, inner, 72 * u};
+            c.round_rect(r, 18 * u, kTile);
+            if (pressed(Hit::ToggleStatus, 0)) c.round_rect(head, 18 * u, kTilePressed);
+            c.text(font_, "连接状态", r.x + 22 * u, head.cy() + 8 * u, 24 * u, kText);
+            if (!v.status_open) {
+                c.text(font_, v.status[0].second, r.right() - 62 * u, head.cy() + 7 * u, 21 * u, kTextDim, false,
+                       Canvas::Align::Right);
+            }
+            arrow(r.right(), head.cy(), v.status_open);
+            hits.push_back({head, Hit::ToggleStatus, 0, true});
+            if (v.status_open) {
+                float ry = r.y + 72 * u;
+                for (const auto& kv : v.status) {
+                    c.text(font_, kv.first, r.x + 22 * u, ry + 28 * u, 21 * u, kTextDim);
+                    c.text(font_, font_.fit(kv.second, 21 * u, inner * 0.62f), r.right() - 22 * u, ry + 28 * u,
+                           21 * u, kText, false, Canvas::Align::Right);
+                    ry += row;
+                }
+            }
+            y = out.status_bottom = r.bottom() + 14 * u;
+        }
+    } else if (v.tab == Tab::Picture) {
+        // Takes effect with the tap, unlike the rest of this page.
+        {
+            const bool on = v.draft.fullscreen_on;
+            const RectF r{pad, y, inner, (on ? 176 : 88) * u};
+            c.round_rect(r, 18 * u, kTile);
+            switch_row({r.x, r.y, r.w, 88 * u}, "使用全屏",
+                       !v.full_available ? "重启中控屏后可用" : "三指左滑进入，右滑返回卡片", on, Hit::FullscreenOn);
+            if (on) {
+                const int next = v.draft.fullscreen ? 0 : 1;
+                const RectF b{r.x + 16 * u, r.y + 94 * u, r.w - 32 * u, 66 * u};
+                c.round_rect(b, b.h / 2, pressed(Hit::Layout, next) ? kRaisedPressed : kRaised);
+                c.text(font_, next ? "进入全屏" : "返回卡片", b.cx(), b.cy() + 9 * u, 25 * u,
+                       v.full_available ? kText : kTextOff, false, Canvas::Align::Center);
+                hits.push_back({b, Hit::Layout, next, true});
+            }
+            y = r.bottom() + 24 * u;
+        }
+
+        section("显示大小");
+        {
+            static const char* kNames[kDisplaySizeLevels] = {"最大", "较大", "适中", "较小", "最小"};
+            const float gap = 10 * u, tw = (inner - gap * (kDisplaySizeLevels - 1)) / kDisplaySizeLevels;
+            for (int i = 0; i < kDisplaySizeLevels; ++i) {
+                const bool on = v.draft.size_level == i + 1;
+                const RectF r{pad + i * (tw + gap), y, tw, 104 * u};
+                tile(r, on, Hit::Size, i + 1);
+                const float g = (44 - i * 7) * u;
+                c.round_rect({r.cx() - g / 2, r.y + 39 * u - g / 2, g, g}, g * 0.26f, on ? kText : kText.alpha(0.42f));
+                c.text(font_, kNames[i], r.cx(), r.bottom() - 17 * u, 20 * u, on ? kText : kTextDim, false,
+                       Canvas::Align::Center);
+            }
+            y += (104 + 24) * u;
+        }
+
+        section("图标栏位置");
+        {
+            static const struct { DockPosition dock; const char* name; } kDocks[] = {
+                {DockPosition::Auto, "自动"}, {DockPosition::Bottom, "底部"}, {DockPosition::Driver, "左侧"}};
+            const float gap = 10 * u, tw = (inner - gap * 2) / 3;
+            for (int i = 0; i < 3; ++i) {
+                const DockPosition dock = kDocks[i].dock;
+                const bool on = v.draft.dock == dock;
+                const RectF r{pad + i * (tw + gap), y, tw, 104 * u};
+                tile(r, on, Hit::Dock, static_cast<int>(dock));
+                // A small picture with the dock where it would be; both places, faintly, if the phone chooses.
+                const RectF screen{r.cx() - 29 * u, r.y + 16 * u, 58 * u, 44 * u};
+                const Color bar = kText.alpha((on ? 1.0f : 0.5f) * (dock == DockPosition::Auto ? 0.5f : 1.0f));
+                c.round_rect_stroke(screen, 9 * u, 2.5f * u, kText.alpha(on ? 0.85f : 0.42f));
+                if (dock != DockPosition::Driver) {
+                    c.round_rect({screen.x + 7 * u, screen.bottom() - 15 * u, screen.w - 14 * u, 8 * u}, 3 * u, bar);
+                }
+                if (dock != DockPosition::Bottom) {
+                    const float cut = dock == DockPosition::Auto ? 26 * u : 14 * u;
+                    c.round_rect({screen.x + 7 * u, screen.y + 7 * u, 8 * u, screen.h - cut}, 3 * u, bar);
+                }
+                c.text(font_, kDocks[i].name, r.cx(), r.bottom() - 16 * u, 20 * u, on ? kText : kTextDim, false,
+                       Canvas::Align::Center);
+            }
+            y += (104 + 24) * u;
+        }
+
+        {
+            const float row = 78 * u, seg_w = 236 * u;
+            const RectF r{pad, y, inner, 2 * row};
+            c.round_rect(r, 18 * u, kTile);
+            c.line(r.x + 22 * u, r.y + row, r.right() - 22 * u, r.y + row, 1.5f, kLine);
+            const auto choice = [&](float ry, const char* title, Hit id, int value,
+                                    std::initializer_list<std::pair<int, const char*>> items) {
+                c.text(font_, title, r.x + 22 * u, ry + row / 2 + 9 * u, 25 * u, kText);
+                segments({r.right() - 14 * u - seg_w, ry + 11 * u, seg_w, row - 22 * u}, kTileInset, 22 * u, id, true, value,
+                         items);
+            };
+            choice(r.y, "画面帧率", Hit::Fps, v.draft.fps, {{60, "60 帧"}, {30, "30 帧"}});
+            choice(r.y + row, "视频编码", Hit::Codec, v.draft.hevc ? 1 : 0, {{0, "H.264"}, {1, "H.265"}});
+            y = r.bottom() + 10 * u;
+            c.text(font_, "推荐 60 帧和 H.264，H.265 还在试验", pad + 4 * u, y + 20 * u, 18 * u, kTextDim);
+            y += 34 * u;
+        }
+    } else {
+        {
+            const float row = 88 * u;
+            const RectF r{pad, y, inner, 3 * row};
+            c.round_rect(r, 18 * u, kTile);
+            switch_row({r.x, r.y, r.w, row}, "倒车后自动恢复", "倒车画面关闭后，重新打开 CarPlay", v.draft.reverse_restore,
+                       Hit::ReverseRestore);
+            switch_row({r.x, r.y + row, r.w, row}, "接管车机媒体", "暂停车机音乐，方向盘控制手机", v.draft.media_panel,
+                       Hit::MediaPanel);
+            switch_row({r.x, r.y + 2 * row, r.w, row}, "收起后保持刷新", "展开就是最新画面，多占一点资源", v.draft.bg_render,
+                       Hit::BgRender);
+            for (int i = 1; i < 3; ++i) {
+                c.line(r.x + 22 * u, r.y + i * row, r.right() - 22 * u, r.y + i * row, 1.5f, kLine);
+            }
+            y = r.bottom() + 24 * u;
+        }
+        if (v.feedback_offered) {
+            const float tile_h = 66 * u, gap = 12 * u, line = 28 * u, button_h = 70 * u;
+            const bool sending = v.report == Report::Sending, taken = v.report == Report::Taken;
+            const bool refused = v.report == Report::Failed && v.report_result.refused != FeedbackResult::Refused::No;
+            section("问题反馈");
+            const RectF r{pad, y, inner, 2 * tile_h + gap + 2 * line + button_h + 66 * u};
+            c.round_rect(r, 18 * u, kTile);
+            {
+                const float x = r.x + 22 * u, width = r.w - 44 * u, tw = (width - 2 * gap) / 3;
+                float ry = r.y + 20 * u;
+                for (int i = 0; i < kFeedbackKindCount; ++i) {
+                    const RectF t{x + (i % 3) * (tw + gap), ry + (i / 3) * (tile_h + gap), tw, tile_h};
+                    c.round_rect(t, 16 * u, pressed(Hit::FeedbackKind, i) && !sending ? kTilePressed : kTileInset);
+                    if (i == v.feedback_kind) chosen(c, t, 16 * u, u);
+                    else c.round_rect_stroke(t, 16 * u, 1.2f * u, kText.alpha(0.08f));
+                    c.text(font_, kFeedbackKinds[i].label, t.cx(), t.cy() + 8 * u, 23 * u, kText, false, Canvas::Align::Center);
+                    hits.push_back({t, Hit::FeedbackKind, i, true});
+                }
+                ry += 2 * tile_h + gap + 14 * u;
+
+                std::string first = "上传时会收集最近 30 分钟的运行日志，", second = "包含手机名称和连接记录，用于排查问题";
+                Color color = kTextDim;
+                if (taken) {
+                    using Log = FeedbackResult::Log;
+                    first = "反馈已收到，编号 " + v.report_result.number;
+                    second = v.report_result.log == Log::Sent ? "谢谢，追问进展时请提供这个编号"
+                           : v.report_result.log == Log::Full ? "今天的日志名额已满，这次只提交了问题类型"
+                                                             : "日志没有传上去，这次只提交了问题类型";
+                    color = kGreen;
+                } else if (refused) {
+                    first = v.report_result.refused == FeedbackResult::Refused::Car ? "今天已经反馈过了" : "今天的反馈已满";
+                    second = v.report_result.refused == FeedbackResult::Refused::Car ? "每台车每天可以反馈一次，请明天再试" : "请明天再试";
+                    color = kAmber;
+                } else if (v.report == Report::Failed) {
+                    first = "暂时传不上去";
+                    second = "请检查车机网络，稍后再试";
+                    color = kAmber;
+                }
+                c.text(font_, first, x, ry + 20 * u, 19 * u, color);
+                c.text(font_, second, x, ry + line + 20 * u, 19 * u, kTextDim);
+                ry += 2 * line + 14 * u;
+
+                const RectF b{x, ry, width, button_h};
+                const bool can = v.feedback_kind >= 0 && !sending && !taken && !refused;
+                if (!can) c.round_rect(b, b.h / 2, kTileInset);
+                else if (pressed(Hit::SendFeedback, 0)) c.round_rect(b, b.h / 2, kAccentTo);
+                else c.round_rect(b, b.h / 2, kAccentFrom, kAccentTo);
+                c.text(font_, sending ? "正在上传…" : taken ? "已提交" : refused ? "明天再试" : v.feedback_kind < 0 ? "请先选择问题类型" : "确认上传",
+                       b.cx(), b.cy() + 9 * u, 25 * u, can ? kText : kTextOff, false, Canvas::Align::Center);
+                hits.push_back({b, Hit::SendFeedback, 0, true});
+            }
+            y = r.bottom() + 24 * u;
+        }
+        c.text(font_, "软件版本 " CARPLAY_VERSION, w / 2, y + 16 * u, 18 * u, kTextDim, false, Canvas::Align::Center);
+        y += 30 * u;
     }
     out.content_h = y - top;
     const float content_h = out.content_h;
