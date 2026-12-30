@@ -214,6 +214,16 @@ void test_display_layout_and_info() {
     CHECK(disp->get("viewAreas")->array_val[0].get("heightPixels")->as_int() == 1040);
     CHECK(disp->get("viewAreas")->array_val[2].get("heightPixels")->as_int() == 980);
     CHECK(!info.get("hevcInfo") && !info.get("oemIcons"));
+    // Of several rates the phone takes the lowest for navigation: only 48 kHz, PCM for the cable, Opus for Wi-Fi.
+    CHECK(info.get("audioFormats")->array_val.size() == 9);
+    for (const PlistValue& f : info.get("audioFormats")->array_val) {
+        const uint64_t out = f.get("audioOutputFormats")->as_uint(), in = f.get("audioInputFormats") ? f.get("audioInputFormats")->as_uint() : 0;
+        const std::string type = f.get("audioType")->as_string();
+        CHECK(((out | in) & ~0x4080c000ULL) == 0);
+        if (type == "media") CHECK(out == (f.get("type")->as_int() == 102 ? 0x800000 : 0x8000) && in == 0);
+        else if (type != "compatibility") CHECK((out & 0x40004000) == 0x40004000);
+        if (type == "telephony" || type == "speechRecognition") CHECK(in == out && in == 0x40004000);
+    }
 
     cfg.oem_icon_label = "投屏设置";
     cfg.oem_icon_png = {1, 2, 3};

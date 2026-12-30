@@ -370,7 +370,28 @@ AudioEngine::MicReport AudioEngine::mic_report() {
     return r;
 }
 
+namespace {
+constexpr int kMicBufferMs = 200;
+
+// 48 kHz mono, handed over packet by packet. The buffer is there for the times when the car is busy and this thread
+// comes late: with 80 ms a call over the cable lost 5 % of its sound. Normally less than one packet waits in it.
+int set_capture_params(snd_pcm_t* cap, snd_pcm_uframes_t period) {
+    snd_pcm_uframes_t buffer = 48 * kMicBufferMs;
+    snd_pcm_hw_params_t* hw = nullptr;
+    snd_pcm_hw_params_alloca(&hw);
+    int rc = snd_pcm_hw_params_any(cap, hw);
+    if (rc >= 0) rc = snd_pcm_hw_params_set_access(cap, hw, SND_PCM_ACCESS_RW_INTERLEAVED);
+    if (rc >= 0) rc = snd_pcm_hw_params_set_format(cap, hw, SND_PCM_FORMAT_S16_LE);
+    if (rc >= 0) rc = snd_pcm_hw_params_set_channels(cap, hw, 1);
+    if (rc >= 0) rc = snd_pcm_hw_params_set_rate(cap, hw, 48000, 0);
+    if (rc >= 0) rc = snd_pcm_hw_params_set_period_size_near(cap, hw, &period, nullptr);
+    if (rc >= 0) rc = snd_pcm_hw_params_set_buffer_size_near(cap, hw, &buffer);
+    return rc < 0 ? rc : snd_pcm_hw_params(cap, hw);
+}
+} // namespace
+
 void AudioEngine::mic_loop(MicUplinkConfig cfg) {
+    if (::setpriority(PRIO_PROCESS, 0, -10) != 0) LOGD(kTag, "no priority boost for the microphone");
     LOGI(kTag, "opening on-demand mic app_in_voice for %s (%s %dHz, %d ms packets)",
          cfg.audio_type.c_str(),
          cfg.codec == AudioCodecKind::Opus ? "Opus" : "LPCM",
@@ -396,10 +417,10 @@ void AudioEngine::mic_loop(MicUplinkConfig cfg) {
         open_failed();
         return;
     }
-    rc = snd_pcm_set_params(cap, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED,
-                            1, 48000, 1, 80000);
+    const size_t cap_frames = static_cast<size_t>(48000 * cfg.frame_ms / 1000);
+    rc = set_capture_params(cap, cap_frames);
     if (rc < 0) {
-        LOGE(kTag, "snd_pcm_set_params(app_in_voice) failed: %s", snd_strerror(rc));
+        LOGE(kTag, "setting up app_in_voice failed: %s", snd_strerror(rc));
         snd_pcm_close(cap);
         open_failed();
         return;
@@ -417,7 +438,6 @@ void AudioEngine::mic_loop(MicUplinkConfig cfg) {
         }
     }
 
-    const size_t cap_frames = static_cast<size_t>(48000 * cfg.frame_ms / 1000);
     std::shared_ptr<EchoCanceller> echo;
     if (cap_frames % EchoCanceller::kBlock == 0) echo = std::make_shared<EchoCanceller>();
     else LOGW(kTag, "no echo cancelling for packets of %d ms", cfg.frame_ms);
@@ -428,6 +448,7 @@ void AudioEngine::mic_loop(MicUplinkConfig cfg) {
     std::vector<int16_t> cap_buf(cap_frames);
     uint8_t opus_out[1024];
     uint64_t last_read_ms = now_ms(), longest_read_ms = 0;
+    snd_pcm_sframes_t most_waiting = 0;
     bool first_read = true;
 
     while (!mic_stop_.load() && !stop_.load()) {
@@ -468,6 +489,7 @@ void AudioEngine::mic_loop(MicUplinkConfig cfg) {
             mic_square_sum_ += sum;
             mic_square_n_ += static_cast<uint64_t>(got);
         }
+        most_waiting = std::max(most_waiting, snd_pcm_avail_update(cap));
         {
             const uint64_t t = now_ms();
             if (!first_read) longest_read_ms = std::max(longest_read_ms, t - last_read_ms);
@@ -498,10 +520,11 @@ void AudioEngine::mic_loop(MicUplinkConfig cfg) {
     snd_pcm_drop(cap);
     snd_pcm_close(cap);
     std::lock_guard<std::mutex> lk(mic_stats_mu_);
-    LOGI(kTag, "closed on-demand mic app_in_voice: %llu ms, %llu frames, %llu packets, %llu read errors, longest wait %llu ms, peak %d of 32768",
+    LOGI(kTag, "closed on-demand mic app_in_voice: %llu ms, %llu frames, %llu packets, %llu read errors, longest wait %llu ms, "
+               "at most %ld of %d ms in the buffer, peak %d of 32768",
          static_cast<unsigned long long>(now_ms() - mic_since_), static_cast<unsigned long long>(mic_stats_.frames),
          static_cast<unsigned long long>(mic_stats_.packets), static_cast<unsigned long long>(mic_stats_.errors),
-         static_cast<unsigned long long>(longest_read_ms), mic_stats_.peak);
+         static_cast<unsigned long long>(longest_read_ms), static_cast<long>(most_waiting / 48), kMicBufferMs, mic_stats_.peak);
 }
 
 } // namespace carplay

@@ -17,9 +17,16 @@ struct EchoCanceller::Impl {
 };
 
 EchoCanceller::EchoCanceller() : impl_(std::make_unique<Impl>()) {
-    webrtc::AudioProcessing::Config cfg; // everything else off: the car has cleaned the microphone already
+    webrtc::AudioProcessing::Config cfg;
     cfg.echo_canceller.enabled = true;
     cfg.high_pass_filter.enabled = true;
+    cfg.noise_suppression.enabled = true; // the less noise is left, the more gain the voice gets while driving
+    cfg.noise_suppression.level = webrtc::AudioProcessing::Config::NoiseSuppression::kModerate;
+    auto& gain = cfg.gain_controller2;
+    gain.enabled = true;
+    gain.adaptive_digital.enabled = true;
+    gain.adaptive_digital.max_gain_db = 24;
+    gain.adaptive_digital.initial_gain_db = 6; // the first second still has some echo in it
     impl_->apm = webrtc::AudioProcessingBuilder().SetConfig(cfg).Create();
     if (!impl_->apm) LOGE("echo", "the echo canceller cannot be created: the other side will hear itself");
 }

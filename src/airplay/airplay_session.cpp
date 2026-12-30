@@ -339,24 +339,23 @@ PlistValue AirPlayServer::build_info_plist() const {
         if (in_fmt != 0) e.set("audioInputFormats", PlistValue::make_uint(in_fmt));
         return e;
     };
-    const uint64_t pcm_voice = 0x3fcULL;
-    const uint64_t pcm_48 = pcm_voice | 0xc000ULL;
-    const uint64_t pcm_mono_48 = 0x154ULL | 0x4000ULL;
-    const uint64_t opus = 0x70000000ULL;
-    const uint64_t aac_48 = 0x800000ULL;
-    const uint64_t in_pcm = cfg_.microphone ? pcm_mono_48 : 0ULL;
-    const uint64_t in_voice = cfg_.microphone ? (pcm_mono_48 | opus) : 0ULL;
+    // Only the best the car can play, 48 kHz: of several rates the phone takes the lowest one for navigation (8 kHz
+    // PCM over the cable, 16 kHz Opus over Wi-Fi), and sometimes for music after a short call. It takes PCM over the
+    // cable and Opus over Wi-Fi, and in a call the same format in both directions.
+    const uint64_t mono = 0x4000ULL, stereo = 0x8000ULL, opus = 0x40000000ULL, aac = 0x800000ULL;
+    const uint64_t voice = mono | opus, sound = mono | stereo;
+    const auto mic = [this](uint64_t formats) { return cfg_.microphone ? formats : 0ULL; };
 
     PlistValue afmts = PlistValue::make_array({
-        make_afmt(100, "compatibility", pcm_48, in_pcm),
-        make_afmt(101, "compatibility", pcm_48, 0),
-        make_afmt(100, "default", pcm_48 | opus, in_voice),
-        make_afmt(100, "alert", pcm_48 | opus, 0),
-        make_afmt(100, "media", pcm_48, 0),
-        make_afmt(100, "telephony", pcm_mono_48 | opus, in_voice),
-        make_afmt(100, "speechRecognition", pcm_mono_48 | opus, in_voice),
-        make_afmt(101, "default", pcm_48 | opus, 0),
-        make_afmt(102, "media", aac_48, 0),
+        make_afmt(100, "compatibility", sound, mic(mono)),
+        make_afmt(101, "compatibility", sound, 0),
+        make_afmt(100, "default", sound | opus, mic(voice)),
+        make_afmt(100, "alert", sound | opus, 0),
+        make_afmt(100, "media", stereo, 0),
+        make_afmt(100, "telephony", voice, mic(voice)),
+        make_afmt(100, "speechRecognition", voice, mic(voice)),
+        make_afmt(101, "default", sound | opus, 0),
+        make_afmt(102, "media", aac, 0),
     });
 
     // Display entry with viewAreas (card + maximized)

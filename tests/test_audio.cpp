@@ -694,6 +694,45 @@ std::vector<float> talk(double seconds, double pitch, float level, uint32_t seed
 
 // A call as in the car: the microphone hears the speakers as loud as they are sent, 231 ms later, with the
 // cabin's reflections and a little distortion. First only the other side talks, then both, then only the user.
+// The driver as quiet as in the car's microphone channel, standing still and driving: as loud as a voice should be,
+// without the noise of the car growing as much.
+void test_quiet_voice() {
+    for (const float noise : {-62.0f, -45.0f}) {
+        auto voice = talk(24, 200, 0.5f, 9);
+        double sum = 0;
+        for (const float v : voice) sum += static_cast<double>(v) * v;
+        const auto scale = static_cast<float>(std::pow(10, -37 / 20.0) / std::sqrt(sum / static_cast<double>(voice.size())));
+        std::mt19937 rng(1);
+        std::normal_distribution<float> normal(0, std::pow(10.0f, noise / 20));
+        EchoCanceller mic;
+        const std::vector<int16_t> silence(kPeriod * 2, 0);
+        std::vector<double> quiet_in, quiet_out;
+        double in = 0, out = 0;
+        int peak = 0;
+        for (size_t at = 0; at + kPeriod <= voice.size(); at += kPeriod) {
+            int16_t block[kPeriod];
+            double before = 0, after = 0;
+            for (size_t i = 0; i < kPeriod; ++i) {
+                block[i] = static_cast<int16_t>(std::lrint(32768 * (voice[at + i] * scale + normal(rng))));
+                before += static_cast<double>(block[i]) * block[i];
+            }
+            mic.played(silence.data(), kPeriod);
+            mic.clean(block, kPeriod);
+            for (const int16_t v : block) after += static_cast<double>(v) * v, peak = std::max(peak, std::abs(v));
+            if (at < 6 * 48000) continue;
+            in += before, out += after;
+            quiet_in.push_back(before), quiet_out.push_back(after);
+        }
+        std::sort(quiet_in.begin(), quiet_in.end());
+        std::sort(quiet_out.begin(), quiet_out.end());
+        const double louder = 10 * std::log10(out / in);
+        const double noisier = 10 * std::log10((quiet_out[10] + 1) / quiet_in[10]);
+        std::printf("       noise at %.0f dB: the voice %+.1f dB, the noise in its pauses %+.1f dB, peak %d\n", noise, louder, noisier, peak);
+        CHECK(louder > (noise < -50 ? 10 : 5) && louder < 18 && noisier < 2 && peak < 32000);
+    }
+    std::printf("[PASS] test_quiet_voice\n");
+}
+
 void test_echo() {
     constexpr size_t kSecond = 48000, kDelay = 231 * 48;
     auto far = talk(24, 120, 0.4f, 1), near = talk(24, 210, 0.2f, 2);
@@ -741,7 +780,6 @@ void test_echo() {
     CHECK(level(mic, 2, 10) > -30 && level(out, 2, 10) < level(mic, 2, 10) - 25);
     CHECK(std::abs(before - level(mic, 2, 10)) < 1.5 && std::abs(after - level(out, 2, 10)) < 3);
     CHECK(level(out, 11, 16) > level(near, 11, 16) - 9);           // both at once: quieter, not gone
-    CHECK(std::abs(level(out, 17, 24) - level(near, 17, 24)) < 1.5); // alone: untouched
     std::printf("[PASS] test_echo\n");
 }
 
@@ -775,7 +813,7 @@ int main(int argc, char** argv) {
     }
     if (only.empty() || only == "car") test_as_in_the_car();
     if (only.empty() || only == "clocks") test_clocks_differ();
-    if (only.empty() || only == "echo") test_echo();
+    if (only.empty() || only == "echo") test_echo(), test_quiet_voice();
     std::printf("ALL AUDIO TESTS PASSED!\n");
     return 0;
 }
