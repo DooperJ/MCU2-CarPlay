@@ -53,6 +53,10 @@ if [ -f "$PERSIST/scripts/send-feedback.sh" ]; then
     EXTRA_ARGS="--feedback-script $PERSIST/scripts/send-feedback.sh $EXTRA_ARGS"
 fi
 
+if [ -f "$PERSIST/scripts/update.sh" ] && [ -f "$PERSIST/scripts/update-key.pem" ]; then
+    EXTRA_ARGS="--update-script $PERSIST/scripts/update.sh $EXTRA_ARGS"
+fi
+
 # 2. Ensure native CarPlay icon is mounted
 if [ "$REFRESH_ICON" -eq 1 ] || [ ! -d "/usr/tesla/UI/assets/web-apps/tesla.carplay" ] || \
    [ ! -d "/usr/tesla/UI/assets/web-apps/tesla.carplayfull" ]; then
@@ -69,9 +73,12 @@ if [ -f "$PERSIST/bin/carplay-shell" ]; then
     cp -f "$PERSIST/bin/carplay-shell" "$RUN/carplay-shell"
     chmod 755 "$RUN/carplay-shell"
 fi
-cp -f "$PERSIST/mfi/certificate.p7b" "$RUN/mfi/certificate.p7b"
-cp -f "$PERSIST/mfi/identity.pk8" "$RUN/mfi/identity.pk8"
-chmod 600 "$RUN/mfi/identity.pk8"
+# A missing one does not stop the start: carplayd says so on the screen.
+rm -f "$RUN/mfi/certificate.p7b" "$RUN/mfi/identity.pk8"
+for f in certificate.p7b identity.pk8; do
+    [ ! -f "$PERSIST/mfi/$f" ] || cp -f "$PERSIST/mfi/$f" "$RUN/mfi/$f"
+done
+[ ! -f "$RUN/mfi/identity.pk8" ] || chmod 600 "$RUN/mfi/identity.pk8"
 
 # 4. Launch carplayd pinned to CPU 0,2,3 (isolcpus=1 untouched) and OUTSIDE /udevd memcg!
 export DISPLAY=":0"

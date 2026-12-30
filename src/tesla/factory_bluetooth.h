@@ -25,13 +25,17 @@ public:
     enum class Listed { No, Yes, Unknown };
     // Answers "devicePaired(<12 hex digits>)" of com.tesla.BluetoothStack as gdbus prints it.
     using Ask = std::function<std::string(const std::string& id)>;
+    // The car's own address as `lv BLUETOOTH_address` prints it.
+    using Own = std::function<std::string()>;
 
-    explicit FactoryBluetooth(std::string dir = "/var/lib/btd", Ask ask = {});
+    explicit FactoryBluetooth(std::string dir = "/var/lib/btd", Ask ask = {}, Own own = {});
 
     // The running service is asked; its file only counts if that does not answer.
     Listed paired(const std::string& address) const;
     std::vector<FactoryPhone> phones() const; // from the file
-    std::string own_address() const;          // the car's; "" if unknown
+    // The car's; "" if unknown. Takes some 30 ms. Not the <bd_addr> of bt_config.xml: that is a default,
+    // the same in every car, and the chip has another one.
+    std::string own_address() const;
     std::string own_name() const;             // what phones list the car as; "" if unknown
     bool same_key(const std::string& address, const std::string& key_hex) const;
 
@@ -40,6 +44,7 @@ private:
 
     std::string dir_;
     Ask ask_;
+    Own own_;
 };
 
 const char* listed_text(FactoryBluetooth::Listed l);

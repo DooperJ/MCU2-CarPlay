@@ -1,6 +1,7 @@
 #include "tesla/factory_bluetooth.h"
 #include "common/exec.h"
 
+#include <algorithm>
 #include <cctype>
 #include <fstream>
 #include <iterator>
@@ -34,6 +35,10 @@ std::string ask_btd(const std::string& id) {
     return run_output("timeout 3 gdbus call --system --dest com.tesla.BluetoothStack --object-path /BluetoothStack "
                       "--method com.tesla.BluetoothStack.devicePaired " + id + " 2>&1");
 }
+
+std::string ask_own() {
+    return run_output("timeout 2 /usr/local/bin/lv BLUETOOTH_address 2>/dev/null");
+}
 } // namespace
 
 std::string normalize_bt_address(const std::string& text) {
@@ -49,8 +54,8 @@ std::string mask_bt_address(const std::string& address) {
     return address.size() < 5 ? "unknown" : ".." + address.substr(address.size() - 5);
 }
 
-FactoryBluetooth::FactoryBluetooth(std::string dir, Ask ask)
-    : dir_(std::move(dir)), ask_(ask ? std::move(ask) : Ask(ask_btd)) {}
+FactoryBluetooth::FactoryBluetooth(std::string dir, Ask ask, Own own)
+    : dir_(std::move(dir)), ask_(ask ? std::move(ask) : Ask(ask_btd)), own_(own ? std::move(own) : Own(ask_own)) {}
 
 bool FactoryBluetooth::read_phones(std::vector<FactoryPhone>& out) const {
     std::string xml;
@@ -88,9 +93,9 @@ FactoryBluetooth::Listed FactoryBluetooth::paired(const std::string& address) co
 }
 
 std::string FactoryBluetooth::own_address() const {
-    std::string xml;
-    if (!read_file(dir_ + "/bt_config.xml", xml)) return {};
-    return normalize_bt_address(element(xml, "bd_addr"));
+    std::string text = own_(); // "aabbccddeeff", with the quotes
+    text.erase(std::remove(text.begin(), text.end(), '"'), text.end());
+    return normalize_bt_address(text);
 }
 
 std::string FactoryBluetooth::own_name() const {

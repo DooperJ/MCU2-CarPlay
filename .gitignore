@@ -20,3 +20,5 @@
 *~
 .vscode/
 .idea/
+# The public half of the update key; the private one never comes in here
+!/deploy/update-key.pem

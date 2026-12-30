@@ -22,7 +22,9 @@ for limit in GLIBC_2.41 GLIBCXX_3.4.33; do
         echo "ERROR: needs $newest, the car has $limit" >&2; exit 1; }
 done
 
-cp deploy/{start-carplay,stop-carplay,mount-webapp,collect-logs,send-feedback}.sh deploy/bsa-kafel-overlay/bsa-dg-overlay.sh "$P/scripts/"
+cp deploy/{start-carplay,stop-carplay,mount-webapp,collect-logs,send-feedback,update}.sh deploy/update.conf deploy/bsa-kafel-overlay/bsa-dg-overlay.sh "$P/scripts/"
+# Without it the program looks for no updates (see sign-release.sh)
+[ ! -f deploy/update-key.pem ] || cp deploy/update-key.pem "$P/scripts/"
 cp -r webapp/tesla.carplay* "$P/webapp/"
 cp deploy/install.sh "$P/"
 cp LICENSE NOTICE.md "$P/licenses/"

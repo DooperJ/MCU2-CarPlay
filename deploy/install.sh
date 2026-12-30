@@ -12,10 +12,24 @@ UPLOAD="$(dirname "$SRC")"
 DEST="${DEST:-/home/thirdparty/carplay}"
 STAGE="$DEST/incoming"
 
+# The only files that are accepted, as in the README; the program checks them again (src/app/self_check.h).
+CERT_MD5=1c086dbd6461cf7852e1491d85df1bfe
+KEY_MD5=8686bc96c046f7c1cea589d99cb1f225
+
 die() { echo "ERROR: $*" >&2; exit 1; }
+# Names the files in a folder that are not the right ones.
+wrong_creds() {
+    [ "$(md5sum < "$1/certificate.p7b" | cut -c1-32)" = "$CERT_MD5" ] || printf ' certificate.p7b'
+    [ "$(md5sum < "$1/identity.pk8" | cut -c1-32)" = "$KEY_MD5" ] || printf ' identity.pk8'
+}
 
 [ "$(id -u)" = 0 ] || die "run this as root on the car."
-[ "$(uname -m)" = x86_64 ] || die "this is not an Intel MCU2 (found $(uname -m))."
+# The AMD successor is x86_64 as well: only the processor's name tells.
+CPU="$(sed -n 's/^model name[^:]*: *//p' "${CPUINFO:-/proc/cpuinfo}" | head -n 1)"
+case "$(uname -m) $CPU" in
+    x86_64*Atom*) ;;
+    *) die "this car computer is not supported, only MCU2 with an Intel Atom is. Found: ${CPU:-$(uname -m)}. Nothing was installed (不支持这台车机，本程序只支持 Intel Atom 车机)." ;;
+esac
 [ "$DEST" != /home/thirdparty/carplay ] || [ -d /usr/tesla/UI ] || die "run this on the car, not on your computer."
 
 cd "$SRC"
@@ -26,6 +40,8 @@ CERT="$UPLOAD/certificate.p7b"
 KEY="$UPLOAD/identity.pk8"
 if [ -f "$CERT" ] && [ -f "$KEY" ]; then
     NEW_CREDS=1
+    WRONG="$(wrong_creds "$UPLOAD")"
+    [ -z "$WRONG" ] || die "wrong MD5:$WRONG. Nothing was installed. Check both files against the README, section MFi (证书校验未通过，请按 README 的“MFi 证书”一节重新核对 MD5)."
 elif [ -f "$CERT" ] || [ -f "$KEY" ]; then
     die "certificate.p7b and identity.pk8 must both be in $UPLOAD."
 elif [ -f "$DEST/mfi/certificate.p7b" ] && [ -f "$DEST/mfi/identity.pk8" ]; then
@@ -64,6 +80,8 @@ if [ "$NEW_CREDS" = 1 ]; then
     mv -f mfi/certificate.p7b mfi/identity.pk8 "$DEST/mfi/"
 fi
 
+WRONG="$(wrong_creds "$DEST/mfi")"
+[ -z "$WRONG" ] || echo "WARNING: wrong MD5 of the installed$WRONG: CarPlay will not connect. Put the right files into $UPLOAD and run this again (证书校验未通过，请按 README 的“MFi 证书”一节重新核对 MD5)."
 echo "Installed to $DEST. Now start it (the centre screen may go black for about 10 seconds):"
 echo "  sh $DEST/scripts/start-carplay.sh"
 echo "The uploaded files, including the private key, are still in $UPLOAD; delete them when done."

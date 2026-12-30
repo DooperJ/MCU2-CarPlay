@@ -38,7 +38,7 @@ void AirPlayServer::update_device_id(const std::string& mac) {
 }
 
 void AirPlayServer::update_bluetooth_id(const std::string& address) {
-    if (!address.empty()) cfg_.bluetooth_id = address;
+    cfg_.bluetooth_id = address;
 }
 
 void AirPlayServer::configure_display(PhysicalSizeMm size, int fps, bool hevc, DockPosition dock) {

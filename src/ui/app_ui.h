@@ -2,6 +2,8 @@
 
 #include "airplay/hid.h"
 #include "app/feedback.h"
+#include "app/self_check.h"
+#include "app/updater.h"
 #include "common/link_phase.h"
 #include "config/phone_book.h"
 #include "config/settings.h"
@@ -32,6 +34,8 @@ struct UiActions {
     std::function<void(bool allowed, bool full)> set_fullscreen;
     // Report a problem, a name from kFeedbackKinds. feedback_done() follows. Unset: not offered.
     std::function<void(const std::string& kind)> send_feedback;
+    // Install the version set_update() has told of. set_update() follows.
+    std::function<void()> install_update;
 };
 
 // Waiting page and settings drawer: state, layout, touch handling and drawing (into memory;
@@ -48,11 +52,12 @@ public:
         WirelessConnecting,
         WirelessUnavailable,
         FactoryPaired,      // the phone has to be removed from the car's own Bluetooth first
+        Problem,            // one that blocks: nothing else is offered
     };
     enum class Hit {
         None, OpenSettings, Done, Tab, FullscreenOn, Layout, Connection, Size, Dock, Fps, Codec, PairWireless, ConnectWireless, SwitchWifiOn, TogglePhone,
         ForgetWired, ForgetWireless, ForgetAll, // index = phone
-        ReverseRestore, BgRender, MediaPanel, ToggleStatus, FeedbackKind, SendFeedback, Apply, CloseNote
+        ReverseRestore, BgRender, MediaPanel, ToggleStatus, FeedbackKind, SendFeedback, Update, Apply, CloseNote
     };
 
     // The pages of the drawer; index of Hit::Tab.
@@ -93,6 +98,7 @@ public:
     void set_fullscreen(bool full); // changed elsewhere; keeps the rest of an open draft
     bool can_go_fullscreen() const; // switched on, and QtCar knows the app
     void set_fullscreen_available(bool on); // QtCar knows the full screen app
+    void set_problems(std::vector<carplay::Problem> problems); // see SelfCheck
     void set_phase(LinkPhase p); // the cable
     void set_blocked_phone(std::string name); // whom LinkPhase::Blocked is about
     void set_car_name(std::string name);      // what phones list the car as, for the same page
@@ -106,6 +112,7 @@ public:
     void call_unanswered(); // after UiActions::connect_wireless
     void wifi_stays_off();  // after UiActions::switch_wifi_on
     void feedback_done(const FeedbackResult& r); // after UiActions::send_feedback
+    void set_update(const UpdateState& s);
     void show_notice(std::string text); // for a moment, at the foot of the drawer
     void show_alert(std::string text);  // for some seconds, on top of whatever is showing
     // CarPlay shares a 2.4 GHz channel with the car's Wi-Fi: says so until the user closes it or it is
@@ -140,10 +147,11 @@ private:
         WirelessIssue issue = WirelessIssue::None; // WirelessUnavailable
         bool calling = false;    // WaitingAny: the user asked for it
         bool switching = false;  // WirelessUnavailable, WifiOff: so did they
+        carplay::Problem problem; // Page::Problem: that one. Else: one to mention, if it has lines
         bool operator==(const PageView& o) const {
             return w == o.w && h == o.h && page == o.page && pairing == o.pairing &&
                    first_time == o.first_time && notice == o.notice && phone == o.phone && car == o.car &&
-                   on_cable == o.on_cable && calling == o.calling && switching == o.switching && issue == o.issue;
+                   on_cable == o.on_cable && calling == o.calling && switching == o.switching && issue == o.issue && problem == o.problem;
         }
     };
     struct PanelView {
@@ -165,6 +173,7 @@ private:
         int feedback_kind = -1;
         Report report = Report::Choosing;
         FeedbackResult report_result;
+        UpdateState update;
         bool changed = false, can_apply = false; // something waits for "save"; and may be saved now
         bool full_available = false;
         std::string hint;
@@ -178,6 +187,7 @@ private:
                    scroll == o.scroll && tab == o.tab &&
                    feedback_offered == o.feedback_offered && changed == o.changed &&
                    feedback_kind == o.feedback_kind && report == o.report &&
+                   update == o.update &&
                    report_result.number == o.report_result.number && report_result.log == o.report_result.log && report_result.refused == o.report_result.refused &&
                    status_open == o.status_open && can_apply == o.can_apply && full_available == o.full_available &&
                    hint == o.hint && status == o.status;
@@ -227,6 +237,7 @@ private:
     Settings saved_;
     Settings draft_;
     bool full_available_ = false;
+    std::vector<carplay::Problem> problems_; // those that block first
     LinkPhase phase_ = LinkPhase::WaitingUsb;
     WirelessStatus wireless_;
     uint64_t phase_since_ = 0;
@@ -262,6 +273,7 @@ private:
     Report report_ = Report::Choosing;
     FeedbackResult report_result_;
     bool feedback_seen_ = false; // the answer was on screen
+    UpdateState update_;
     // Drawer and gesture
     bool panel_open_ = false;
     Tab tab_ = Tab::Connection;

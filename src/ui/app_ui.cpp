@@ -118,6 +118,11 @@ void AppUi::set_fullscreen_available(bool on) {
     full_available_ = on;
 }
 
+void AppUi::set_problems(std::vector<Problem> problems) {
+    std::lock_guard<std::mutex> lk(mu_);
+    problems_ = std::move(problems);
+}
+
 void AppUi::set_phase(LinkPhase p) {
     std::lock_guard<std::mutex> lk(mu_);
     phase_ = p;
@@ -237,6 +242,11 @@ void AppUi::feedback_done(const FeedbackResult& r) {
 }
 
 // The drawer opens: a report on its way, and an answer nobody has seen, stay.
+void AppUi::set_update(const UpdateState& s) {
+    std::lock_guard<std::mutex> lk(mu_);
+    update_ = s;
+}
+
 bool AppUi::reset_feedback_locked() {
     if (report_ == Report::Sending) return false;
     if (report_ != Report::Choosing && !feedback_seen_) { // show it now
@@ -279,6 +289,7 @@ bool AppUi::has_alert(uint64_t now) const {
 
 AppUi::Page AppUi::current_page_locked(uint64_t now) const {
     const uint64_t age = now > phase_since_ ? now - phase_since_ : 0;
+    if (!problems_.empty() && problems_.front().blocks) return Page::Problem;
     if (wireless_.phase == WirelessPhase::Pairing) return Page::WirelessPairing;
     // The cable has the say, except where it waits for the user or got stuck.
     const bool cable_stuck = phase_ == LinkPhase::WaitingUsb || phase_ == LinkPhase::WaitingTrust ||
@@ -368,7 +379,7 @@ void AppUi::move_locked(float x, float y) {
 }
 
 void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
-    enum class Todo { None, Apply, Forget, Pair, Connect, WifiOn, Layout, Feedback } todo = Todo::None;
+    enum class Todo { None, Apply, Forget, Pair, Connect, WifiOn, Layout, Feedback, Update } todo = Todo::None;
     bool full_on = false, full = false;
     Settings apply_settings;
     PairedPhone forget;
@@ -482,6 +493,10 @@ void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
                 feedback = kFeedbackKinds[feedback_kind_].name;
                 todo = Todo::Feedback;
                 break;
+            case Hit::Update:
+                if (update_.phase == UpdateState::Phase::None || update_.busy()) break;
+                todo = Todo::Update;
+                break;
             case Hit::TogglePhone: {
                 if (index < 0 || index >= static_cast<int>(phones_.size())) break;
                 const std::string key = phone_key(phones_[index]);
@@ -540,6 +555,7 @@ void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
     if (todo == Todo::Connect && actions_.connect_wireless) actions_.connect_wireless();
     if (todo == Todo::Layout && actions_.set_fullscreen) actions_.set_fullscreen(full_on, full);
     if (todo == Todo::Feedback && actions_.send_feedback) actions_.send_feedback(feedback);
+    if (todo == Todo::Update && actions_.install_update) actions_.install_update();
     if (todo == Todo::WifiOn && actions_.switch_wifi_on) actions_.switch_wifi_on();
     if (todo == Todo::Apply && actions_.apply) {
         const ApplyResult r = actions_.apply(apply_settings);
@@ -602,6 +618,7 @@ AppUi::PanelView AppUi::panel_view_locked(int w, int h, uint64_t now) const {
     v.feedback_kind = feedback_kind_;
     v.report = report_;
     v.report_result = report_result_;
+    v.update = update_;
     v.wireless = wireless_;
     v.session = session_link_;
     v.changed = draft_ != saved_;
@@ -657,6 +674,9 @@ AppUi::Frame AppUi::prepare(int win_w, int win_h, bool has_video, uint64_t now) 
         page.w = win_w;
         page.h = win_h;
         page.page = current_page_locked(now);
+        // Pages with a guide of their own have the user busy already.
+        if (!problems_.empty() && page.page != Page::WirelessPairing && page.page != Page::FactoryPaired &&
+            page.page != Page::WaitingTrust) page.problem = problems_.front();
         if (page.page == Page::WirelessPairing) page.pairing = wireless_;
         page.calling = page.page == Page::WaitingAny && calling_ && now < calling_until_;
         if (page.page == Page::WirelessUnavailable) {
@@ -874,7 +894,7 @@ std::vector<AppUi::HitBox> AppUi::draw_page(const PageView& v, std::vector<Dot>&
     const bool busy = v.page == Page::Connecting || v.page == Page::Applying || v.page == Page::WirelessConnecting;
     const bool cable = (v.page == Page::FactoryPaired && !v.on_cable) || v.page == Page::WaitingUsb || v.page == Page::WirelessNoPhone || v.page == Page::WirelessUnavailable;
     const bool air = v.page == Page::WaitingAny || v.page == Page::WaitingBluetooth || v.page == Page::WirelessPairing || v.page == Page::WirelessConnecting;
-    const Color accent = v.page == Page::WaitingTrust || v.page == Page::FactoryPaired ? kAmber : v.page == Page::Failed ? kRed : kAccent;
+    const Color accent = v.page == Page::WaitingTrust || v.page == Page::FactoryPaired ? kAmber : v.page == Page::Failed || v.page == Page::Problem ? kRed : kAccent;
 
     // Picture and text: stacked in the card, side by side when maximized.
     const float k = s * (wide ? 1.4f : 1.05f);
@@ -976,6 +996,9 @@ std::vector<AppUi::HitBox> AppUi::draw_page(const PageView& v, std::vector<Dot>&
                     break;
             }
             break;
+        case Page::Problem:
+            title = v.problem.title;
+            break;
         case Page::FactoryPaired: {
             const std::string phone = font_.fit(display_name(v.phone), detail_size, 360 * s);
             title = "请先移除车机蓝牙配对";
@@ -987,7 +1010,16 @@ std::vector<AppUi::HitBox> AppUi::draw_page(const PageView& v, std::vector<Dot>&
     if (!v.notice.empty()) detail = v.notice;
 
     const float text_w = wide ? w * 0.36f : std::min(w * 0.82f, 820 * s);
-    const auto lines = detail.empty() ? std::vector<std::string>() : wrap(font_, detail, detail_size, text_w);
+    const auto wrapped = [&](const std::vector<std::string>& texts) {
+        std::vector<std::string> out;
+        for (const auto& t : texts) for (auto& l : wrap(font_, t, detail_size, text_w)) out.push_back(std::move(l));
+        return out;
+    };
+    // A problem that blocks is all the page is about; another one stands below what the page says.
+    const auto lines = v.page == Page::Problem && v.notice.empty() ? wrapped(v.problem.lines)
+                     : detail.empty() ? std::vector<std::string>() : wrapped({detail});
+    const auto warning = v.page == Page::Problem ? std::vector<std::string>() : wrapped(v.problem.lines);
+    const float warning_h = warning.empty() ? 0 : line_h * warning.size() + 18 * s;
     float steps_w = 0; // as wide as its longest line, so that the block can be centred
     if (steps) {
         for (const auto& t : steps->text) steps_w = std::max(steps_w, font_.measure(t, detail_size));
@@ -996,13 +1028,14 @@ std::vector<AppUi::HitBox> AppUi::draw_page(const PageView& v, std::vector<Dot>&
     const float steps_h = steps ? draw_steps(nullptr, *steps, 0, 0, steps_w, detail_size) + 14 * s : 0;
     const float bh = std::max(68 * s, 52.0f), fs = std::max(27 * s, 21.0f);
     const float action_h = action.empty() ? 0 : bh + 34 * s;
-    const float text_h = title_size * 1.25f + 14 * s + steps_h + line_h * lines.size() + action_h;
+    const float text_h = title_size * 1.25f + 14 * s + steps_h + line_h * lines.size() + warning_h + action_h;
 
     float ox, oy, tx, ty;
     if (wide) {
         const float gap = 130 * s;
         float widest = std::max(steps_w, font_.measure(title, title_size, true));
         for (const auto& l : lines) widest = std::max(widest, font_.measure(l, detail_size));
+        for (const auto& l : warning) widest = std::max(widest, font_.measure(l, detail_size));
         ox = (w - pic_w - gap - widest) / 2;
         oy = (h - pic_h) / 2;
         tx = ox + pic_w + gap;
@@ -1079,7 +1112,7 @@ std::vector<AppUi::HitBox> AppUi::draw_page(const PageView& v, std::vector<Dot>&
         anchors.push_back({X(152), Y(120), 7 * k, rgb(0xE3DAFF)});
         anchors.push_back({X(268), Y(120), 7 * k, rgb(0xE3DAFF)});
     }
-    if (v.page == Page::Failed) {
+    if (v.page == Page::Failed || v.page == Page::Problem) {
         c.circle(X(211), Y(120), 25 * k, rgb(0x14161F));
         c.circle(X(211), Y(120), 20 * k, kRed);
         c.line(X(211), Y(110), X(211), Y(122), 4.5f * k, kText);
@@ -1095,6 +1128,11 @@ std::vector<AppUi::HitBox> AppUi::draw_page(const PageView& v, std::vector<Dot>&
     }
     for (const auto& l : lines) {
         c.text(font_, l, tx, y + detail_size * 1.1f, detail_size, kTextDim, false, align);
+        y += line_h;
+    }
+    if (!warning.empty()) y += 18 * s;
+    for (const auto& l : warning) {
+        c.text(font_, l, tx, y + detail_size * 1.1f, detail_size, kAmber, false, align);
         y += line_h;
     }
 
@@ -1474,6 +1512,42 @@ AppUi::PanelLayout AppUi::draw_panel(const PanelView& v) {
             y += 34 * u;
         }
     } else {
+        if (v.update.phase != UpdateState::Phase::None) {
+            using Phase = UpdateState::Phase;
+            const float line = 30 * u, button_h = 70 * u, width = inner - 44 * u;
+            std::string say = "CarPlay 会中断几秒，证书和设置都会保留";
+            Color color = kTextDim;
+            switch (v.update.phase) {
+                case Phase::Downloading: say = "下载时可以继续使用 CarPlay"; break;
+                case Phase::Restarting: say = "马上会自动重新打开"; break;
+                case Phase::NotParked: say = "请挂 P 挡后再更新"; color = kAmber; break;
+                case Phase::InCall: say = "通话中，挂断后再更新"; color = kAmber; break;
+                case Phase::Failed: say = "更新没有完成，请检查车机网络，稍后再试"; color = kAmber; break;
+                default: break;
+            }
+            const RectF r{pad, y, inner, (52 + 14) * u + line * v.update.notes.size() + line + button_h + 40 * u};
+            c.round_rect(r, 18 * u, kTile);
+            c.round_rect_stroke(r, 18 * u, 2.5f * u, kAccent);
+            const float x = r.x + 22 * u;
+            c.text(font_, "发现新版本 " + v.update.version, x, r.y + 44 * u, 26 * u, kText, true);
+            float ry = r.y + 62 * u;
+            for (const auto& note : v.update.notes) {
+                c.circle(x + 4 * u, ry + 14 * u, 3 * u, kAccent);
+                c.text(font_, font_.fit(note, 20 * u, width - 18 * u), x + 18 * u, ry + 21 * u, 20 * u, kText);
+                ry += line;
+            }
+            c.text(font_, say, x, ry + 22 * u, 19 * u, color);
+            ry += line + 16 * u;
+            const RectF b{x, ry, width, button_h};
+            const bool can = !v.update.busy();
+            if (!can) c.round_rect(b, b.h / 2, kTileInset);
+            else if (pressed(Hit::Update, 0)) c.round_rect(b, b.h / 2, kAccentTo);
+            else c.round_rect(b, b.h / 2, kAccentFrom, kAccentTo);
+            c.text(font_, v.update.phase == Phase::Downloading ? "正在下载…" : v.update.phase == Phase::Restarting ? "正在安装…" : "更新",
+                   b.cx(), b.cy() + 9 * u, 25 * u, can ? kText : kTextOff, false, Canvas::Align::Center);
+            hits.push_back({b, Hit::Update, 0, true});
+            y = r.bottom() + 24 * u;
+        }
         {
             const float row = 88 * u;
             const RectF r{pad, y, inner, 3 * row};

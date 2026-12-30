@@ -2,7 +2,9 @@
 #include "airplay/hap_crypto.h"
 #include "app/link_arbiter.h"
 #include "app/phone_link.h"
+#include "app/self_check.h"
 #include "app/session_hub.h"
+#include "app/updater.h"
 #include "app/wireless_link.h"
 #include "apple/lockdown.h"
 #include "apple/mfi_auth.h"
@@ -67,6 +69,7 @@ void print_usage(const char* argv0) {
         "  --bt-mac MAC        Only ever connect this phone wirelessly (default: any paired one)\n"
         "  --bt-overlay PATH   bsa-dg-overlay.sh, applied before Bluetooth is first used (default: none)\n"
         "  --feedback-script PATH  send-feedback.sh; without it the settings offer no feedback\n"
+        "  --update-script PATH    update.sh; without it no new versions are looked for\n"
         "  --headless          Run without X11/EGL/touch (protocol/audio bench mode)\n"
         "  --debug             Enable verbose logging\n"
         "  --quiet             Log warnings and errors only\n",
@@ -93,6 +96,7 @@ int main(int argc, char** argv) {
     std::string wireless_bt_mac;
     std::string bt_overlay_script;
     std::string feedback_script;
+    std::string update_script;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -116,6 +120,7 @@ int main(int argc, char** argv) {
         else if (arg == "--no-wireless") wireless_override = 0;
         else if (arg == "--bt-overlay" && i + 1 < argc) bt_overlay_script = argv[++i];
         else if (arg == "--feedback-script" && i + 1 < argc) feedback_script = argv[++i];
+        else if (arg == "--update-script" && i + 1 < argc) update_script = argv[++i];
         else if (arg == "--bt-mac" && i + 1 < argc) wireless_bt_mac = argv[++i];
         else if (arg == "--headless") headless = true;
         else if (arg == "--debug") set_log_level(LogLevel::Debug);
@@ -154,9 +159,16 @@ int main(int argc, char** argv) {
          settings.bg_render ? 1 : 0, settings.fullscreen ? 1 : 0, settings.media_panel ? 1 : 0,
          use_mic ? 1 : 0, use_media_panel ? 1 : 0, headless ? 1 : 0);
 
-    // 1. Load Offline MFi 3.0 credentials
+    // 1. What keeps CarPlay from working whatever the phone does; then the offline MFi 3.0 credentials.
+    // If something blocks, only the page that says so runs: no USB, no wireless.
+    SelfCheck::Setup check_setup;
+    check_setup.mfi_dir = mfi_dir;
+    SelfCheck self_check(std::move(check_setup));
+    const std::vector<Problem> found = self_check.run();
+    const bool blocked = any_blocks(found);
+    if (blocked && headless) return 1; // nobody would see the page; the log has it
     MfiAuth mfi;
-    if (!mfi.load(mfi_dir + "/certificate.p7b", mfi_dir + "/identity.pk8")) {
+    if (!blocked && !mfi.load(mfi_dir + "/certificate.p7b", mfi_dir + "/identity.pk8")) {
         LOGE(kTag, "No usable MFi credentials (certificate.p7b + identity.pk8) in %s; see README", mfi_dir.c_str());
         return 1;
     }
@@ -195,6 +207,14 @@ int main(int argc, char** argv) {
     // 3. UI (waiting page + settings drawer) + Video Decoder + EGL Renderer + Passive Touch
     std::unique_ptr<AppUi> ui;
     FeedbackSender feedback(feedback_script, [&](const FeedbackResult& r) { ui->feedback_done(r); });
+    Updater updater({headless ? "" : update_script, CARPLAY_VERSION, state_dir, "/run/thirdparty/carplay/update.log"},
+                    {[&](const UpdateState& s) { ui->set_update(s); },
+                     [&](Updater::News news, const std::string& v) {
+                         ui->show_alert(news == Updater::News::Available ? "有新版本 " + v + "，可以在“投屏设置 → 更多”里更新"
+                                      : news == Updater::News::Updated ? "已更新到 " + v
+                                      : v + " 没能正常启动，已退回原来的版本");
+                     },
+                     [&] { return in_call.load(); }});
     VaapiDecoder decoder;
     std::unique_ptr<EglRenderer> renderer;
     std::unique_ptr<TouchRouter> touch_router;
@@ -287,8 +307,10 @@ int main(int argc, char** argv) {
             const LinkKind link = session_link.load();
             feedback.send(kind, link == LinkKind::Wired ? "wired" : link == LinkKind::Wireless ? "wireless" : "none");
         };
+        actions.install_update = [&] { updater.install(); };
         ui = std::make_unique<AppUi>(font_path, std::move(actions));
         ui->set_saved_settings(settings);
+        ui->set_problems(found);
 
         renderer = std::make_unique<EglRenderer>(geom_file, *ui, shell_sock);
         renderer->set_bg_render(settings.bg_render);
@@ -462,7 +484,10 @@ int main(int argc, char** argv) {
             [&](int area_idx) { hub.send_view_area(area_idx); },
             [&](bool visible) {
                 if (visible && session_link.load() != LinkKind::None) hub.send_force_keyframe();
+                // The user may have solved one meanwhile. Not one that blocks: that takes a new start.
+                if (visible && !blocked) ui->set_problems(self_check.run());
                 if (visible) wireless->call_now();
+                if (visible) updater.look();
                 if (!visible) ui->close_panel();
                 reverse.window_visible(visible);
             });
@@ -522,7 +547,8 @@ int main(int argc, char** argv) {
             airplay.update_device_id(info.ncm_mac_str);
             const std::string car_bt = factory_bt.own_address();
             airplay.update_bluetooth_id(car_bt);
-            LOGI(kTag, "phone on the cable; it is told the car's Bluetooth address %s", mask_bt_address(car_bt).c_str());
+            if (car_bt.empty()) LOGW(kTag, "phone on the cable; the car's Bluetooth address cannot be read, the phone is not told it");
+            else LOGI(kTag, "phone on the cable; it is told the car's Bluetooth address %s", mask_bt_address(car_bt).c_str());
             Settings now_settings;
             {
                 std::lock_guard<std::mutex> lk(settings_mu);
@@ -633,9 +659,10 @@ int main(int argc, char** argv) {
             airplay.poll_timers(now_ms());
         });
 
-    usb.start();
-
-    wireless->start();
+    if (!blocked) {
+        usb.start();
+        wireless->start();
+    }
 
     LOGI(kTag, "carplayd running (press Ctrl-C or SIGTERM to stop cleanly)");
 
@@ -646,6 +673,7 @@ int main(int argc, char** argv) {
     while (!g_stop.load()) {
         ::usleep(100000);
         const uint64_t now = now_ms();
+        updater.poll(now);
         if (now >= next_mic_log) {
             next_mic_log = now + 1000;
             static int seconds = 0;

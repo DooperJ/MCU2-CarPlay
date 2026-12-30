@@ -103,7 +103,9 @@ rm -rf /tmp/carplay
 
 ### 升级
 
-下载新版安装包，重复第 2、3 步。证书不用再传，会保留原来的；`start-carplay.sh` 会先停止旧版本。
+CarPlay 每天检查一次新版本。有新版本时，在“投屏设置 → 更多”里点“更新”即可：需要挂 P 挡、没有通话，CarPlay 会中断几秒，证书、配对和设置都保留。新版本不能正常启动时，会自动退回原来的版本。安装包只从本仓库的 Releases 下载，并且要通过签名校验。
+
+也可以手动更新：下载新版安装包，重复第 2、3 步。证书不用再传，会保留原来的；`start-carplay.sh` 会先停止旧版本。
 
 ## MFi 证书
 
@@ -131,11 +133,11 @@ md5sum certificate.p7b identity.pk8
 
 （Windows 显示大写字母，不影响比较。）
 
-MD5 不一致时请重新取一次。证书格式不对时，程序可能照常启动，手机也能配对，但进不了 CarPlay。上表的值取自 DiPlay 0.2.23；如果 DiPlay 以后换了证书，或者你用的是自己的证书，MD5 会不同。
+MD5 不一致时请重新取一次。**安装脚本和主程序都会核对，只接受上表的两个文件**：安装时不一致会停止安装，启动时不一致会在屏幕上提示，并且不连接手机。上表的值取自 DiPlay 0.2.23；如果 DiPlay 以后换了证书，需要等本项目更新。
 
 这是很多人共用的实验证书，并非签发给本项目，Apple 随时可能让它失效。只供个人使用，不要再分发。
 
-缺少证书时，安装脚本和主程序都会直接报错退出。请不要公开你的私钥。
+请不要公开你的私钥。
 
 ## 无线 CarPlay（实验性）
 
@@ -187,11 +189,8 @@ sh bsa-dg-overlay.sh revert         # 撤销蓝牙补丁（用过无线才需要
 **应用菜单里没有 CarPlay**
 运行 `sh start-carplay.sh --refresh-icon` 重新注册。非中国区请先看上文的 `regions` 说明。
 
-**报错 `No usable MFi credentials`**
-证书缺失，或两个文件的格式不对，见 [MFi 证书](#mfi-证书)。
-
-**手机已经配对，但一直进不了 CarPlay**
-先核对证书：在车机上运行 `md5sum /home/thirdparty/carplay/mfi/*`，结果要和 [MFi 证书](#mfi-证书)里的一致。不一致就重新取这两个文件，再重复安装的第 2、3 步。
+**提示“证书校验未通过，无法使用 CarPlay”**
+证书文件缺失，或 MD5 和 [MFi 证书](#mfi-证书)里的不一致。在车机上运行 `md5sum /home/thirdparty/carplay/mfi/*` 可以看到现在装的是哪一份。重新取这两个文件，再重复安装的第 2、3 步。
 
 **插线后没有反应**
 确认数据线支持数据传输，解锁 iPhone 并留意“信任”弹窗，再重新插拔一次。
@@ -259,7 +258,7 @@ ctest --test-dir build --output-on-failure   # 不需要证书和车机
 - `./deploy/package.sh` 生成与 Releases 相同结构的安装包，放在 `dist/`，再按上文安装。
 - `./deploy/install-to-car.sh root@<车机地址>` 直接传到车上，只传有变化的文件，支持断点续传，适合反复调试。需要 SSH 密钥登录，并把证书放在 `identity/offline-mfi/`（已被 `.gitignore` 忽略）。网络很慢时可以限速，例如 `BWLIMIT=40`（KB/s）。
 
-发布新版本：修改 `CMakeLists.txt` 里的版本号，在 [CHANGELOG.md](CHANGELOG.md) 里加上同名的一节，提交后推送标签（例如 `v1.0.0`），GitHub Actions 会自动编译、测试并发布安装包，更新日志会放进发布说明。
+发布新版本：修改 `CMakeLists.txt` 里的版本号，在 [CHANGELOG.md](CHANGELOG.md) 里加上同名的一节，提交后推送标签（例如 `v1.0.0`），GitHub Actions 会自动编译、测试并发布安装包，更新日志会放进发布说明。最后把安装包下载到 `dist/`，用 `deploy/sign-release.sh sign <安装包>` 签名，把生成的 `update.txt` 和 `update.txt.sig` 上传到同一个 Release，车上才会看到新版本。
 
 ## 目录
 

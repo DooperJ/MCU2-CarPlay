@@ -110,6 +110,7 @@ add_library(carplay_core STATIC
     src/airplay/iap_tunnel.cpp
     src/airplay/airplay_session.cpp
     src/app/session_hub.cpp
+    src/app/self_check.cpp
     src/audio/audio_mixer.cpp
     src/audio/aac_decoder.cpp
     src/audio/echo_canceller.cpp
@@ -148,6 +149,7 @@ add_library(carplay_ui STATIC
     src/ui/canvas.cpp
     src/ui/app_ui.cpp
     src/app/feedback.cpp
+    src/app/updater.cpp
     src/input/touch_router.cpp
 )
 target_include_directories(carplay_ui PRIVATE ${FREETYPE_INCLUDE_DIRS})
@@ -276,6 +278,7 @@ enable_testing()
 foreach(t protocol ui media wireless links)
     add_test(NAME ${t} COMMAND test_${t})
 endforeach()
+add_test(NAME update COMMAND sh ${CMAKE_SOURCE_DIR}/tests/test_update.sh)
 foreach(t short car clocks echo) # apart, as some take half a minute
     add_test(NAME audio_${t} COMMAND test_audio ${t})
 endforeach()

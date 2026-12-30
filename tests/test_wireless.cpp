@@ -622,7 +622,8 @@ int test_factory_bluetooth() {
     CHECK(::mkdtemp(dir) != nullptr);
     const std::string d = dir, addr = "11:22:33:AA:BB:CC";
     std::string asked, answer = "(true,)\n";
-    FactoryBluetooth bt(d, [&](const std::string& id) { asked = id; return answer; });
+    std::string own;
+    FactoryBluetooth bt(d, [&](const std::string& id) { asked = id; return answer; }, [&] { return own; });
     CHECK(bt.phones().empty() && bt.own_address().empty() && bt.own_name().empty());
     CHECK(bt.paired(addr) == L::Yes && asked == "112233aabbcc");
     CHECK(bt.paired("11-22-33-aa-bb-cc") == L::Yes);
@@ -651,7 +652,15 @@ int test_factory_bluetooth() {
     }
     CHECK(bt.phones().size() == 1 && bt.phones()[0].name == "Test iPhone" && bt.phones()[0].address == addr);
     CHECK(bt.paired(addr) == L::Yes && bt.paired("22:22:33:AA:BB:CC") == L::No);
-    CHECK(bt.own_address() == "02:00:00:AA:BB:01" && bt.own_name() == "My Car");
+    CHECK(bt.own_name() == "My Car");
+    // Its own address: never the one in the file, which is the same in every car.
+    CHECK(bt.own_address().empty());
+    own = "\"020000aabb02\"\n";
+    CHECK(bt.own_address() == "02:00:00:AA:BB:02");
+    for (const char* bad : {"DV BLUETOOTH_address NOT FOUND\n", "\"<invalid>\"\n", "\"\"\n", "\"000000000000\"\n"}) {
+        own = bad;
+        CHECK(bt.own_address().empty());
+    }
     CHECK(bt.same_key(addr, "0102030405060708090a0b0c0d0e0f10") && bt.same_key(addr, "100f0e0d0c0b0a090807060504030201"));
     CHECK(!bt.same_key(addr, "ffffffffffffffffffffffffffffffff") && !bt.same_key(addr, ""));
     { std::ofstream f(d + "/bt_devices.xml"); f << "<X>\n  <bt_devices>\n  </bt_devices>\n</X>\n"; }

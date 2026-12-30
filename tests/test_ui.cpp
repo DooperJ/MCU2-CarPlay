@@ -14,11 +14,15 @@
 #include "ui/app_ui.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <sys/stat.h>
 #include <tuple>
@@ -382,6 +386,7 @@ struct Harness {
     std::vector<int> layouts; // 0 = switched off, 1 = card, 2 = full screen
     int connects = 0;
     std::vector<std::string> reports;
+    int updates = 0;
     std::function<void()> wifi_on;
     std::function<void()> during_apply;
     AppUi ui;
@@ -398,7 +403,8 @@ struct Harness {
                   [this] { ++connects; },
                   [this] { if (wifi_on) wifi_on(); },
                   [this](bool on, bool full) { layouts.push_back(on ? full + 1 : 0); },
-                  [this](const std::string& kind) { reports.push_back(kind); }}) {}
+                  [this](const std::string& kind) { reports.push_back(kind); },
+                  [this] { ++updates; }}) {}
 
     AppUi::Frame settle() { // long enough for the slide and the resize delay
         for (int i = 0; i < 20; ++i) { t += 30; ui.prepare(w, h, video, t); }
@@ -1266,6 +1272,235 @@ void test_feedback() {
     std::printf("[PASS] test_feedback\n");
 }
 
+void test_self_check() {
+    char tmp[] = "/tmp/carplay_test_check_XXXXXX";
+    CHECK(::mkdtemp(tmp) != nullptr);
+    const std::string d = tmp;
+    for (const char* sub : {"/mfi", "/apps", "/apps/tesla.carplay", "/switches"}) CHECK(::mkdir((d + sub).c_str(), 0700) == 0);
+    SelfCheck::Setup setup;
+    setup.mfi_dir = d + "/mfi";
+    setup.cpuinfo = d + "/cpuinfo";
+    write_text(setup.cpuinfo, "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Atom(TM) Processor A3950 @ 1.60GHz\n");
+    setup.web_apps = d + "/apps";
+    setup.store_switches = d + "/switches";
+    setup.certificate_md5 = "900150983cd24fb0d6963f7d28e17f72"; // of "abc"
+    setup.identity_md5 = "f96b697d7cb7938d525a2f31aaf161d0";    // of "message digest"
+    const std::string cert = d + "/mfi/certificate.p7b", key = d + "/mfi/identity.pk8";
+    SelfCheck check(setup);
+    const auto says = [&](const char* what) {
+        const auto p = check.run();
+        CHECK(p.size() == 1 && p[0].blocks && any_blocks(p) && !p[0].title.empty() && p[0].lines.size() == 2);
+        return p[0].lines[0].find(what) == 0;
+    };
+    CHECK(says("缺少 certificate.p7b 和 identity.pk8。"));
+    write_text(cert, "abc");
+    CHECK(says("缺少 identity.pk8。"));
+    write_text(key, "message digest");
+    CHECK(check.run().empty());
+    write_text(cert, "abcd");
+    CHECK(says("certificate.p7b 不正确。"));
+    write_text(key, "");
+    CHECK(says("缺少 identity.pk8，certificate.p7b 不正确。"));
+    write_text(key, "x");
+    CHECK(says("certificate.p7b 和 identity.pk8 不正确。"));
+    CHECK(check.run()[0].lines[0].find("README") != std::string::npos);
+
+    // Another processor comes before anything else. One that cannot be read is no reason.
+    write_text(setup.cpuinfo, "processor\t: 0\nmodel name\t: AMD Ryzen Embedded V1000 with Radeon Graphics\t\n");
+    const auto amd = check.run();
+    CHECK(amd.size() == 2 && amd[0].blocks && amd[0].title == "不支持这台车机" && amd[0].lines.size() == 1);
+    const std::string name = "AMD Ryzen Embedded V1000 with Radeon Graphics", &said = amd[0].lines[0];
+    CHECK(said.size() > name.size() && said.compare(said.size() - name.size(), name.size(), name) == 0);
+    for (const char* text : {"", "processor\t: 0\n", "model name\t: \n"}) {
+        write_text(setup.cpuinfo, text);
+        CHECK(check.run().size() == 1);
+    }
+
+    // The other CarPlay app: only a hint, and only until it is switched off.
+    CHECK(::mkdir((d + "/apps/carplay.native").c_str(), 0700) == 0);
+    auto p = check.run();
+    CHECK(p.size() == 2 && p[0].blocks && !p[1].blocks);
+    write_text(cert, "abc");
+    write_text(key, "message digest");
+    p = check.run();
+    CHECK(p.size() == 1 && !any_blocks(p) && p[0].lines.size() == 1 && p[0].lines[0].find("PlaidBox") != std::string::npos);
+    const std::string sw = d + "/switches/carplay.native.json";
+    write_text(sw, "{\n  \"app_id\": \"carplay.native\",\n  \"enabled\": true\n}\n");
+    CHECK(check.run().size() == 1);
+    write_text(sw, "{\n  \"app_id\": \"carplay.native\",\n  \"enabled\": false\n}\n");
+    CHECK(check.run().empty());
+    CHECK(std::system(("rm -rf " + d).c_str()) == 0);
+    std::printf("[PASS] test_self_check\n");
+}
+
+void test_problem_pages() {
+    using P = AppUi::Page;
+    const Problem bad{true, "证书校验未通过，无法使用 CarPlay",
+                      {"certificate.p7b 和 identity.pk8 不正确。请按项目 README 的“MFi 证书”一节，重新核对两个文件的 MD5，然后重新安装",
+                       "github.com/DooperJ/MCU2-CarPlay"}};
+    const Problem other{false, "", {"检测到 PlaidBox CarPlay，会影响本程序连接手机。请在 PlaidBox 里关闭它，然后重启车机"}};
+    const int sizes[][2] = {{1180, 1040}, {1920, 1100}, {1180, 400}, {600, 400}};
+    for (const auto& sz : sizes) {
+        const std::string size = std::to_string(sz[0]) + "x" + std::to_string(sz[1]);
+        Harness x(sz[0], sz[1]);
+        // Whatever the links are doing, this is what the user has to know. The settings stay in reach.
+        x.ui.set_problems({{true, "不支持这台车机", {"本程序只支持 Intel Atom 车机（MCU2），这台是 AMD Ryzen Embedded V1000 with Radeon Graphics"}}, bad});
+        save_shot("problem-processor-" + size, x.settle(), x.w, x.h);
+        x.ui.set_problems({bad, other});
+        for (const LinkPhase phase : {LinkPhase::WaitingUsb, LinkPhase::Connecting, LinkPhase::Blocked}) {
+            x.ui.set_phase(phase);
+            CHECK(x.settle().page_kind == P::Problem);
+        }
+        WirelessStatus pairing;
+        pairing.phase = WirelessPhase::Pairing;
+        x.ui.set_wireless(pairing);
+        const AppUi::Frame f = x.settle();
+        CHECK(f.page && f.page_kind == P::Problem && x.ui.hit_boxes_for_test().size() == 1);
+        CHECK(x.find(Hit::OpenSettings, 0).w > 0);
+        save_shot("problem-certificate-" + size, f, x.w, x.h);
+
+        // One that does not block changes nothing but the text, and goes away again.
+        x.ui.set_wireless({});
+        x.ui.set_phones(kPhones, "");
+        x.ui.set_phase(LinkPhase::WaitingUsb);
+        x.ui.set_problems({});
+        CHECK(x.settle().page_kind == P::WaitingUsb);
+        x.ui.set_problems({other});
+        CHECK(x.ui.prepare(x.w, x.h, false, x.t).page_changed);
+        save_shot("problem-other-" + size, x.settle(), x.w, x.h);
+        CHECK(x.settle().page_kind == P::WaitingUsb && !x.ui.prepare(x.w, x.h, false, x.t).page_changed);
+        WirelessStatus waiting;
+        waiting.phase = WirelessPhase::Waiting;
+        x.ui.set_wireless(waiting);
+        CHECK(x.settle().page_kind == P::WaitingAny && x.find(Hit::ConnectWireless, 0).bottom() < x.h);
+        save_shot("problem-other-wireless-" + size, x.settle(), x.w, x.h);
+        x.ui.set_problems({});
+        CHECK(x.ui.prepare(x.w, x.h, false, x.t).page_changed);
+    }
+    {
+        Harness x(1180, 1040); // the longest page: every step is explained
+        x.ui.set_problems({other});
+        save_shot("problem-other-first-time", x.settle(), x.w, x.h);
+    }
+    std::printf("[PASS] test_problem_pages\n");
+}
+
+void test_update_card() {
+    using Phase = UpdateState::Phase;
+    const UpdateState found = parse_update("version=1.0.1\nnote=启动自检\nnote=有线连接时的车机蓝牙地址\nnew\n");
+    CHECK(found.phase == Phase::Available && found.version == "1.0.1" && found.notes.size() == 2);
+    CHECK(parse_update("version=1.0.1\nnone\n").phase == Phase::None && parse_update("new\n").phase == Phase::None);
+    CHECK(parse_update("").phase == Phase::None && parse_update("failed").phase == Phase::None);
+    const int sizes[][2] = {{1180, 1040}, {1920, 1100}, {1180, 980}};
+    for (const auto& sz : sizes) {
+        Harness x(sz[0], sz[1]);
+        const auto shot = [&](const char* name) { save_shot(std::string("update-") + name + "-" + std::to_string(x.w) + "x" + std::to_string(x.h), x.settle(), x.w, x.h); };
+        x.ui.open_panel();
+        x.settle();
+        x.page(Tab::More);
+        CHECK(x.find(Hit::Update, 0).w == 0); // nothing to offer, nothing to see
+        x.ui.set_update(found);
+        shot("available");
+        const RectF b = x.find(Hit::Update, 0);
+        CHECK(b.w > 0 && b.bottom() < x.h / 2.0f);
+        x.tap(Hit::Update);
+        CHECK(x.updates == 1);
+        UpdateState s = found;
+        int tries = 1;
+        for (const auto& [phase, name] : {std::pair<Phase, const char*>{Phase::Downloading, "downloading"}, {Phase::Restarting, "restarting"},
+                                          {Phase::NotParked, "not-parked"}, {Phase::InCall, "in-call"}, {Phase::Failed, "failed"}}) {
+            s.phase = phase;
+            x.ui.set_update(s);
+            shot(name);
+            x.tap(Hit::Update); // not while it is at it, again after that
+            tries += s.busy() ? 0 : 1;
+            CHECK(x.updates == tries);
+        }
+        x.ui.set_update({});
+        x.settle();
+        CHECK(x.find(Hit::Update, 0).w == 0);
+    }
+    std::printf("[PASS] test_update_card\n");
+}
+
+// Against a script that says what the test wants.
+void test_updater() {
+    using Phase = UpdateState::Phase;
+    char tmp[] = "/tmp/carplay_test_update_XXXXXX";
+    CHECK(::mkdtemp(tmp) != nullptr);
+    const std::string d = tmp, script = d + "/update.sh";
+    write_text(script, "echo $1 $2 >> '" + d + "/calls'\ncase $1 in apply) sleep 0.3; ls /proc/$$/fd | wc -l > '" + d + "/fds'; echo $$ $(ps -o sid= -p $$) > '" + d + "/ids';;\n"
+                       "*) cat '" + d + "/'$1;; esac\n");
+    const auto calls = [&] { std::ifstream f(d + "/calls"); return std::string(std::istreambuf_iterator<char>(f), {}); };
+    std::mutex mu;
+    std::vector<UpdateState> states;
+    std::vector<std::pair<Updater::News, std::string>> news;
+    std::atomic<bool> call{false};
+    const auto wait = [&](Phase p) {
+        for (int i = 0; i < 300; ++i) {
+            { std::lock_guard<std::mutex> lk(mu); if (!states.empty() && states.back().phase == p) return true; }
+            ::usleep(10000);
+        }
+        return false;
+    };
+    const auto make = [&] {
+        return std::make_unique<Updater>(Updater::Setup{script, "1.0.0", d, d + "/log"}, Updater::Hooks{
+            [&](const UpdateState& s) { std::lock_guard<std::mutex> lk(mu); states.push_back(s); },
+            [&](Updater::News n, const std::string& v) { std::lock_guard<std::mutex> lk(mu); news.emplace_back(n, v); },
+            [&] { return call.load(); }});
+    };
+    write_text(d + "/check", "version=1.0.1\nnew\n");
+    write_text(d + "/parked", "no\n");
+    write_text(d + "/fetch", "bad\n");
+    auto u = make();
+    u->install(); // nothing known yet
+    CHECK(calls().empty());
+    u->look();
+    CHECK(wait(Phase::Available));
+    u->look(); // not every time the window opens
+    ::usleep(100000);
+    CHECK(calls() == "check 1.0.0\n");
+    { std::lock_guard<std::mutex> lk(mu); CHECK(news.size() == 1 && news[0].first == Updater::News::Available && news[0].second == "1.0.1"); }
+    u->install();
+    CHECK(wait(Phase::NotParked));
+    CHECK(calls().find("fetch") == std::string::npos);
+    write_text(d + "/parked", "yes\n");
+    call = true;
+    u->install();
+    CHECK(wait(Phase::InCall));
+    call = false;
+    u->install();
+    CHECK(wait(Phase::Failed)); // the package was not in order
+    CHECK(calls().find("apply") == std::string::npos);
+    write_text(d + "/fetch", "ready\n");
+    const int leak = ::open("/dev/null", O_RDONLY); // like a listening socket: must not be handed on
+    u->install();
+    CHECK(wait(Phase::Restarting));
+    u.reset(); // the installation goes on without it
+    std::string fds, ids;
+    for (int i = 0; i < 300 && ids.empty(); ++i) { ::usleep(10000); std::ifstream f(d + "/ids"); std::getline(f, ids); }
+    { std::ifstream f(d + "/fds"); std::getline(f, fds); }
+    ::close(leak);
+    CHECK(!ids.empty() && std::atoi(fds.c_str()) <= 5); // 0, 1, 2 and the script itself
+    CHECK(std::atoi(ids.c_str() + ids.find(' ')) != ::getsid(0));
+
+    // The next program: tells how it went, once, and does not announce the same version again.
+    news.clear();
+    states.clear();
+    u = make();
+    u->look();
+    CHECK(wait(Phase::Available));
+    write_text(d + "/update_result", "back 1.0.1\n");
+    uint64_t t = now_ms();
+    u->poll(t);
+    u->poll(t += 3000);
+    u->poll(t += 3000);
+    { std::lock_guard<std::mutex> lk(mu); CHECK(news.size() == 1 && news[0].first == Updater::News::WentBack && news[0].second == "1.0.1"); }
+    u.reset();
+    CHECK(std::system(("rm -rf " + d).c_str()) == 0);
+    std::printf("[PASS] test_updater\n");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) g_shots = argv[1];
     test_settings_store();
@@ -1275,6 +1510,8 @@ int main(int argc, char** argv) {
     test_font_prefers_simplified();
     test_touch_router();
     test_waiting_page();
+    test_self_check();
+    test_problem_pages();
     test_reverse_restore();
     test_three_finger_swipe();
     test_window_mode();
@@ -1287,6 +1524,8 @@ int main(int argc, char** argv) {
     test_slow_wifi_note();
     test_switch_wifi_on();
     test_feedback();
+    test_update_card();
+    test_updater();
     std::printf("ALL UI UNIT TESTS PASSED!\n");
     return 0;
 }
