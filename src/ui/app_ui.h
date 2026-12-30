@@ -36,6 +36,8 @@ struct UiActions {
     std::function<void(const std::string& kind)> send_feedback;
     // Install the version set_update() has told of. set_update() follows.
     std::function<void()> install_update;
+    // Look for a new version now. set_update() follows. Unset: neither is offered.
+    std::function<void()> check_update;
 };
 
 // Waiting page and settings drawer: state, layout, touch handling and drawing (into memory;
@@ -57,7 +59,7 @@ public:
     enum class Hit {
         None, OpenSettings, Done, Tab, FullscreenOn, Layout, Connection, Size, Dock, Fps, Codec, PairWireless, ConnectWireless, SwitchWifiOn, TogglePhone,
         ForgetWired, ForgetWireless, ForgetAll, // index = phone
-        ReverseRestore, BgRender, MediaPanel, ToggleStatus, FeedbackKind, SendFeedback, Update, Apply, CloseNote
+        ReverseRestore, BgRender, MediaPanel, ToggleStatus, FeedbackKind, SendFeedback, Update, CheckUpdate, Apply, CloseNote
     };
 
     // The pages of the drawer; index of Hit::Tab.
@@ -174,6 +176,7 @@ private:
         Report report = Report::Choosing;
         FeedbackResult report_result;
         UpdateState update;
+        bool update_offered = false;
         bool changed = false, can_apply = false; // something waits for "save"; and may be saved now
         bool full_available = false;
         std::string hint;

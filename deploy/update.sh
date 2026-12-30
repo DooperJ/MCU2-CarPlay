@@ -2,8 +2,10 @@
 # Updates an app from its GitHub releases. Runs on the car, called by the app itself (src/app/updater.cpp). The
 # same for every app: what differs is in update.conf next to it.
 #
-#   update.sh check <installed version>   asks GitHub, once a day at most. Prints "version=", "note=" and as the
-#                                         last line "new", "none", "failed" or "off" (no key: nothing is offered)
+#   update.sh check <installed version> [now]
+#                                         asks GitHub, once a day at most, with "now" in any case. Prints "version=",
+#                                         "size=", "note=" and as the last line "new", "none", "failed", "held" (there
+#                                         is one, but it did not run here) or "off" (no key: nothing is offered)
 #   update.sh fetch                       downloads and checks that version: "ready", "bad" or "failed"
 #   update.sh parked                      "yes" or "no"
 #   update.sh apply                       installs what was fetched, restarts the app and goes back to the version
@@ -40,13 +42,14 @@ newer() { # than $2, which may be a candidate like 1.0.0-rc.1
 case "${1:-}" in
 check)
     [ -f "$KEY" ] || say off
-    [ "$#" = 2 ] || say failed
+    [ "$#" -ge 2 ] || say failed
+    NOW_ASKED="${3:-}"
     DAY="$(TZ=CST-8 date +%Y-%m-%d)" NOW="$(date +%s)" NOTHING=none
     ask() {
         # An attempt without an answer does not count, but it is not repeated at once.
         TRIED="$(cat "$STATE/update_tried" 2>/dev/null)"
         AGO="$((NOW - ${TRIED:-0}))"
-        [ "$AGO" -ge 3600 ] || [ "$AGO" -lt 0 ] || return 1
+        [ "$NOW_ASKED" = now ] || [ "$AGO" -ge 3600 ] || [ "$AGO" -lt 0 ] || return 1
         echo "$NOW" > "$STATE/update_tried"
         T="$(mktemp -d)" || return 1
         trap 'rm -rf "$T"' EXIT
@@ -58,11 +61,13 @@ check)
         rm -f "$STATE/update_tried"
     }
     # Without an answer, what was found earlier is still offered.
-    [ "$(cat "$STATE/update_day" 2>/dev/null)" = "$DAY" ] || ask || NOTHING=failed
+    { [ "$NOW_ASKED" != now ] && [ "$(cat "$STATE/update_day" 2>/dev/null)" = "$DAY" ]; } || ask || NOTHING=failed
     V="$(version)"
     [ -n "$V" ] && newer "$V" "$2" || say "$NOTHING"
-    [ "$(cat "$STATE/update_failed" 2>/dev/null)" != "$V" ] || say "$NOTHING" # did not run here: wait for the next one
+    # Did not run here: wait for the next one, unless the user asks.
+    [ "$NOW_ASKED" = now ] || [ "$(cat "$STATE/update_failed" 2>/dev/null)" != "$V" ] || say held
     echo "version=$V"
+    echo "size=$(value size)"
     sed -n 's/^note=/note=/p' "$FOUND" | head -n 3
     say new
     ;;
@@ -131,5 +136,5 @@ apply)
     fi
     rm -rf "$WORK"
     ;;
-*) sed -n '2,16s/^# \{0,1\}//p' "$0"; exit 2 ;;
+*) sed -n '2,18s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac

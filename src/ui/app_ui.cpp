@@ -379,7 +379,7 @@ void AppUi::move_locked(float x, float y) {
 }
 
 void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
-    enum class Todo { None, Apply, Forget, Pair, Connect, WifiOn, Layout, Feedback, Update } todo = Todo::None;
+    enum class Todo { None, Apply, Forget, Pair, Connect, WifiOn, Layout, Feedback, Update, CheckUpdate } todo = Todo::None;
     bool full_on = false, full = false;
     Settings apply_settings;
     PairedPhone forget;
@@ -494,8 +494,10 @@ void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
                 todo = Todo::Feedback;
                 break;
             case Hit::Update:
-                if (update_.phase == UpdateState::Phase::None || update_.busy()) break;
-                todo = Todo::Update;
+                if (update_.offered() && !update_.busy()) todo = Todo::Update;
+                break;
+            case Hit::CheckUpdate:
+                if (!update_.offered() && !update_.busy()) todo = Todo::CheckUpdate;
                 break;
             case Hit::TogglePhone: {
                 if (index < 0 || index >= static_cast<int>(phones_.size())) break;
@@ -556,6 +558,7 @@ void AppUi::on_touch(const std::vector<HidTouchContact>& contacts) {
     if (todo == Todo::Layout && actions_.set_fullscreen) actions_.set_fullscreen(full_on, full);
     if (todo == Todo::Feedback && actions_.send_feedback) actions_.send_feedback(feedback);
     if (todo == Todo::Update && actions_.install_update) actions_.install_update();
+    if (todo == Todo::CheckUpdate && actions_.check_update) actions_.check_update();
     if (todo == Todo::WifiOn && actions_.switch_wifi_on) actions_.switch_wifi_on();
     if (todo == Todo::Apply && actions_.apply) {
         const ApplyResult r = actions_.apply(apply_settings);
@@ -619,6 +622,7 @@ AppUi::PanelView AppUi::panel_view_locked(int w, int h, uint64_t now) const {
     v.report = report_;
     v.report_result = report_result_;
     v.update = update_;
+    v.update_offered = static_cast<bool>(actions_.check_update);
     v.wireless = wireless_;
     v.session = session_link_;
     v.changed = draft_ != saved_;
@@ -1512,10 +1516,33 @@ AppUi::PanelLayout AppUi::draw_panel(const PanelView& v) {
             y += 34 * u;
         }
     } else {
-        if (v.update.phase != UpdateState::Phase::None) {
+        if (v.update_offered && !v.update.offered()) { // the version, and whether it is the newest
+            using Phase = UpdateState::Phase;
+            std::string say = "每天自动检查一次新版本", label = "检查更新";
+            Color color = kTextDim;
+            switch (v.update.phase) {
+                case Phase::Checking: say = "正在连接更新服务器"; label = "正在检查…"; break;
+                case Phase::UpToDate: say = "已经是最新版本"; color = kGreen; break;
+                case Phase::CheckFailed: say = "连接失败，请检查网络"; label = "重新检查"; color = kAmber; break;
+                default: break;
+            }
+            const RectF r{pad, y, inner, 100 * u};
+            c.round_rect(r, 18 * u, kTile);
+            const RectF b{r.right() - 172 * u, r.cy() - 30 * u, 150 * u, 60 * u};
+            const float width = b.x - r.x - 40 * u;
+            c.text(font_, font_.fit("当前版本 " CARPLAY_VERSION, 25 * u, width), r.x + 22 * u, r.y + 43 * u, 25 * u, kText);
+            c.text(font_, font_.fit(say, 19 * u, width), r.x + 22 * u, r.y + 75 * u, 19 * u, color);
+            const bool can = !v.update.busy();
+            c.round_rect(b, b.h / 2, can && pressed(Hit::CheckUpdate, 0) ? kTilePressed : kTileInset);
+            c.round_rect_stroke(b, b.h / 2, 1.5f * u, can ? kAccent : kText.alpha(0.08f));
+            c.text(font_, label, b.cx(), b.cy() + 8 * u, 22 * u, can ? kText : kTextOff, false, Canvas::Align::Center);
+            hits.push_back({b, Hit::CheckUpdate, 0, true});
+            y = r.bottom() + 24 * u;
+        }
+        if (v.update.offered()) {
             using Phase = UpdateState::Phase;
             const float line = 30 * u, button_h = 70 * u, width = inner - 44 * u;
-            std::string say = "CarPlay 会中断几秒，证书和设置都会保留";
+            std::string say = "当前版本 " CARPLAY_VERSION "，更新会中断几秒";
             Color color = kTextDim;
             switch (v.update.phase) {
                 case Phase::Downloading: say = "下载时可以继续使用 CarPlay"; break;
@@ -1536,14 +1563,14 @@ AppUi::PanelLayout AppUi::draw_panel(const PanelView& v) {
                 c.text(font_, font_.fit(note, 20 * u, width - 18 * u), x + 18 * u, ry + 21 * u, 20 * u, kText);
                 ry += line;
             }
-            c.text(font_, say, x, ry + 22 * u, 19 * u, color);
+            c.text(font_, font_.fit(say, 19 * u, width), x, ry + 22 * u, 19 * u, color);
             ry += line + 16 * u;
             const RectF b{x, ry, width, button_h};
             const bool can = !v.update.busy();
             if (!can) c.round_rect(b, b.h / 2, kTileInset);
             else if (pressed(Hit::Update, 0)) c.round_rect(b, b.h / 2, kAccentTo);
             else c.round_rect(b, b.h / 2, kAccentFrom, kAccentTo);
-            c.text(font_, v.update.phase == Phase::Downloading ? "正在下载…" : v.update.phase == Phase::Restarting ? "正在安装…" : "更新",
+            c.text(font_, v.update.phase == Phase::Downloading ? (v.update.percent > 0 ? "正在下载 " + std::to_string(v.update.percent) + "%" : std::string("正在下载…")) : v.update.phase == Phase::Restarting ? "正在安装…" : "立即更新",
                    b.cx(), b.cy() + 9 * u, 25 * u, can ? kText : kTextOff, false, Canvas::Align::Center);
             hits.push_back({b, Hit::Update, 0, true});
             y = r.bottom() + 24 * u;
@@ -1616,8 +1643,10 @@ AppUi::PanelLayout AppUi::draw_panel(const PanelView& v) {
             }
             y = r.bottom() + 24 * u;
         }
-        c.text(font_, "软件版本 " CARPLAY_VERSION, w / 2, y + 16 * u, 18 * u, kTextDim, false, Canvas::Align::Center);
-        y += 30 * u;
+        if (!v.update_offered) {
+            c.text(font_, "软件版本 " CARPLAY_VERSION, w / 2, y + 16 * u, 18 * u, kTextDim, false, Canvas::Align::Center);
+            y += 30 * u;
+        }
     }
     out.content_h = y - top;
     const float content_h = out.content_h;

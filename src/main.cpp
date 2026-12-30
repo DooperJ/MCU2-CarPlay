@@ -207,7 +207,8 @@ int main(int argc, char** argv) {
     // 3. UI (waiting page + settings drawer) + Video Decoder + EGL Renderer + Passive Touch
     std::unique_ptr<AppUi> ui;
     FeedbackSender feedback(feedback_script, [&](const FeedbackResult& r) { ui->feedback_done(r); });
-    Updater updater({headless ? "" : update_script, CARPLAY_VERSION, state_dir, "/run/thirdparty/carplay/update.log"},
+    Updater updater({headless ? "" : update_script, CARPLAY_VERSION, state_dir, "/run/thirdparty/carplay/update.log",
+                     "/run/thirdparty/carplay/update/package.tar.gz"},
                     {[&](const UpdateState& s) { ui->set_update(s); },
                      [&](Updater::News news, const std::string& v) {
                          ui->show_alert(news == Updater::News::Available ? "有新版本 " + v + "，可以在“投屏设置 → 更多”里更新"
@@ -307,7 +308,10 @@ int main(int argc, char** argv) {
             const LinkKind link = session_link.load();
             feedback.send(kind, link == LinkKind::Wired ? "wired" : link == LinkKind::Wireless ? "wireless" : "none");
         };
-        actions.install_update = [&] { updater.install(); };
+        if (!update_script.empty()) {
+            actions.install_update = [&] { updater.install(); };
+            actions.check_update = [&] { updater.check(); };
+        }
         ui = std::make_unique<AppUi>(font_path, std::move(actions));
         ui->set_saved_settings(settings);
         ui->set_problems(found);

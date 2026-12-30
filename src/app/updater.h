@@ -11,19 +11,27 @@ namespace carplay {
 
 struct UpdateState {
     enum class Phase {
-        None,        // nothing to offer
+        None,        // nobody has looked yet, or without an answer
+        Checking,    // these three only after check()
+        UpToDate,    // (this one also after look())
+        CheckFailed,
         Available,
         Downloading,
         Restarting,  // this program is about to be replaced
-        NotParked,   // the three after a try; it is still available
+        NotParked,   // the last three after a try; it is still available
         InCall,
         Failed,
     };
     Phase phase = Phase::None;
     std::string version;
     std::vector<std::string> notes; // what is new, a few words each
-    bool operator==(const UpdateState& o) const { return phase == o.phase && version == o.version && notes == o.notes; }
-    bool busy() const { return phase == Phase::Downloading || phase == Phase::Restarting; }
+    uint64_t size = 0;              // of the package, in bytes
+    int percent = 0;                // while downloading
+    bool operator==(const UpdateState& o) const {
+        return phase == o.phase && version == o.version && notes == o.notes && size == o.size && percent == o.percent;
+    }
+    bool busy() const { return phase == Phase::Checking || phase == Phase::Downloading || phase == Phase::Restarting; }
+    bool offered() const { return phase >= Phase::Available; } // there is a new version, whatever became of it
 };
 
 // The output of `update.sh check`; its last line counts.
@@ -39,6 +47,7 @@ public:
         std::string version;   // of this program
         std::string state_dir; // STATE in update.conf
         std::string log;       // for the installation, which outlives this program
+        std::string package;   // where update.sh downloads to, to see how far it is
     };
     struct Hooks {
         std::function<void(const UpdateState&)> on_state;
@@ -49,8 +58,9 @@ public:
     ~Updater(); // does not wait
 
     void look();     // the user opened the window. The script asks GitHub only once a day
+    void check();    // the user wants to know now
     void install();
-    void poll(uint64_t now_ms); // from the main loop: what came of the last installation
+    void poll(uint64_t now_ms); // from the main loop: how far a download is, what came of the last installation
 
 private:
     struct Shared {
@@ -59,12 +69,15 @@ private:
         UpdateState state;
         std::string told_path; // the version the user has been told about
         bool busy = false;
+        bool asked = false;    // by the user, who gets an answer in any case
         bool gone = false;
         void set(UpdateState::Phase phase);
     };
     const Setup setup_;
     std::shared_ptr<Shared> shared_;
-    uint64_t looked_ms_ = 0, started_ms_ = 0, polled_ms_ = 0;
+    void ask(bool now);
+
+    uint64_t looked_ms_ = 0, started_ms_ = 0, polled_ms_ = 0, progress_ms_ = 0;
 };
 
 } // namespace carplay

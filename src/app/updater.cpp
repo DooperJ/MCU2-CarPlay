@@ -3,10 +3,14 @@
 #include "common/exec.h"
 #include "common/log.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 namespace carplay {
 namespace {
@@ -31,11 +35,15 @@ std::string first_word(const std::string& path) {
 
 UpdateState parse_update(const std::string& output) {
     UpdateState s;
-    if (last_line(output) != "new") return s;
+    const std::string result = last_line(output);
+    if (result == "none") s.phase = UpdateState::Phase::UpToDate;
+    if (result == "failed") s.phase = UpdateState::Phase::CheckFailed;
+    if (result != "new") return s;
     std::istringstream lines(output);
     std::string line;
     while (std::getline(lines, line)) {
         if (line.rfind("version=", 0) == 0) s.version = line.substr(8);
+        if (line.rfind("size=", 0) == 0) s.size = std::strtoull(line.c_str() + 5, nullptr, 10);
         if (line.rfind("note=", 0) == 0 && line.size() > 5 && s.notes.size() < 3) s.notes.push_back(line.substr(5));
     }
     if (s.version.empty() || s.version.size() > 16) return {};
@@ -67,18 +75,39 @@ void Updater::look() {
         shared_->busy = true;
     }
     looked_ms_ = now;
-    std::thread([command = "timeout 100 sh '" + setup_.script + "' check '" + setup_.version + "' 2>/dev/null", version = setup_.version, shared = shared_] {
+    ask(false);
+}
+
+void Updater::check() {
+    if (setup_.script.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(shared_->mu);
+        if (shared_->state.busy()) return;
+        shared_->asked = true;
+        shared_->set(UpdateState::Phase::Checking);
+        if (shared_->busy) return; // look() is at it: its answer will do
+        shared_->busy = true;
+    }
+    ask(true);
+}
+
+void Updater::ask(bool now) {
+    std::thread([command = "timeout 100 sh '" + setup_.script + "' check '" + setup_.version + "'" + (now ? " now" : "") + " 2>/dev/null",
+                 version = setup_.version, shared = shared_] {
         const std::string out = run_output(command);
-        const UpdateState s = parse_update(out);
+        UpdateState s = parse_update(out);
         LOGI(kTag, "installed %s, check: %s %s", version.c_str(), last_line(out).c_str(), s.version.c_str());
         std::lock_guard<std::mutex> lk(shared->mu);
         shared->busy = false;
+        const bool asked = std::exchange(shared->asked, false);
+        if (asked && s.phase == UpdateState::Phase::None) s.phase = UpdateState::Phase::CheckFailed;
+        if (!asked && s.phase == UpdateState::Phase::CheckFailed) return; // the user did not ask, and need not know
         if (shared->gone || s == shared->state) return;
         shared->state = s;
         shared->set(s.phase);
         if (s.phase != UpdateState::Phase::Available || first_word(shared->told_path) == s.version) return;
         std::ofstream(shared->told_path) << s.version << "\n";
-        if (shared->hooks.on_news) shared->hooks.on_news(News::Available, s.version);
+        if (shared->hooks.on_news && !asked) shared->hooks.on_news(News::Available, s.version);
     }).detach();
 }
 
@@ -86,8 +115,9 @@ void Updater::install() {
     using Phase = UpdateState::Phase;
     {
         std::lock_guard<std::mutex> lk(shared_->mu);
-        if (setup_.script.empty() || shared_->busy || shared_->state.phase == Phase::None) return;
+        if (setup_.script.empty() || shared_->busy || !shared_->state.offered()) return;
         shared_->busy = true;
+        shared_->state.percent = 0;
         shared_->set(Phase::Downloading);
     }
     std::thread([script = "sh '" + setup_.script + "' ", path = setup_.script, log = setup_.log, shared = shared_] {
@@ -133,6 +163,16 @@ void Updater::install() {
 
 void Updater::poll(uint64_t now) {
     if (setup_.script.empty()) return;
+    if (now - progress_ms_ >= 1000) {
+        progress_ms_ = now;
+        std::lock_guard<std::mutex> lk(shared_->mu);
+        struct stat st{};
+        if (shared_->state.phase == UpdateState::Phase::Downloading && shared_->state.size > 0 &&
+            ::stat(setup_.package.c_str(), &st) == 0) {
+            const int percent = static_cast<int>(std::min<uint64_t>(99, static_cast<uint64_t>(st.st_size) * 100 / shared_->state.size));
+            if (percent != std::exchange(shared_->state.percent, percent)) shared_->set(UpdateState::Phase::Downloading);
+        }
+    }
     if (!started_ms_) started_ms_ = now;
     if (now - started_ms_ > kResultWaitMs || now - polled_ms_ < 2000) return;
     polled_ms_ = now;

@@ -396,7 +396,7 @@ struct Harness {
     std::vector<int> layouts; // 0 = switched off, 1 = card, 2 = full screen
     int connects = 0;
     std::vector<std::string> reports;
-    int updates = 0;
+    int updates = 0, checks = 0;
     std::function<void()> wifi_on;
     std::function<void()> during_apply;
     AppUi ui;
@@ -414,7 +414,8 @@ struct Harness {
                   [this] { if (wifi_on) wifi_on(); },
                   [this](bool on, bool full) { layouts.push_back(on ? full + 1 : 0); },
                   [this](const std::string& kind) { reports.push_back(kind); },
-                  [this] { ++updates; }}) {}
+                  [this] { ++updates; },
+                  [this] { ++checks; }}) {}
 
     AppUi::Frame settle() { // long enough for the slide and the resize delay
         for (int i = 0; i < 20; ++i) { t += 30; ui.prepare(w, h, video, t); }
@@ -1399,8 +1400,10 @@ void test_update_card() {
     using Phase = UpdateState::Phase;
     const UpdateState found = parse_update("version=1.0.1\nnote=启动自检\nnote=有线连接时的车机蓝牙地址\nnew\n");
     CHECK(found.phase == Phase::Available && found.version == "1.0.1" && found.notes.size() == 2);
-    CHECK(parse_update("version=1.0.1\nnone\n").phase == Phase::None && parse_update("new\n").phase == Phase::None);
-    CHECK(parse_update("").phase == Phase::None && parse_update("failed").phase == Phase::None);
+    CHECK(parse_update("version=1.0.1\nsize=1200\nnew\n").size == 1200);
+    CHECK(parse_update("version=1.0.1\nnone\n").phase == Phase::UpToDate && parse_update("new\n").phase == Phase::None);
+    CHECK(parse_update("").phase == Phase::None && parse_update("held\n").phase == Phase::None && parse_update("off").phase == Phase::None);
+    CHECK(parse_update("failed").phase == Phase::CheckFailed);
     const int sizes[][2] = {{1180, 1040}, {1920, 1100}, {1180, 980}};
     for (const auto& sz : sizes) {
         Harness x(sz[0], sz[1]);
@@ -1408,10 +1411,24 @@ void test_update_card() {
         x.ui.open_panel();
         x.settle();
         x.page(Tab::More);
-        CHECK(x.find(Hit::Update, 0).w == 0); // nothing to offer, nothing to see
+        // The version and a button to look for a new one, always
+        int looks = 0;
+        for (const auto& [phase, name] : {std::pair<Phase, const char*>{Phase::None, "version"}, {Phase::Checking, "checking"},
+                                          {Phase::UpToDate, "up-to-date"}, {Phase::CheckFailed, "check-failed"}}) {
+            UpdateState s;
+            s.phase = phase;
+            x.ui.set_update(s);
+            shot(name);
+            const RectF b = x.find(Hit::CheckUpdate, 0);
+            CHECK(b.w > 0 && b.bottom() < x.h / 2.0f && x.find(Hit::Update, 0).w == 0);
+            x.tap(Hit::CheckUpdate);
+            looks += phase == Phase::Checking ? 0 : 1;
+            CHECK(x.checks == looks && x.updates == 0);
+        }
         x.ui.set_update(found);
         shot("available");
         const RectF b = x.find(Hit::Update, 0);
+        CHECK(x.find(Hit::CheckUpdate, 0).w == 0);
         CHECK(b.w > 0 && b.bottom() < x.h / 2.0f);
         x.tap(Hit::Update);
         CHECK(x.updates == 1);
@@ -1420,6 +1437,7 @@ void test_update_card() {
         for (const auto& [phase, name] : {std::pair<Phase, const char*>{Phase::Downloading, "downloading"}, {Phase::Restarting, "restarting"},
                                           {Phase::NotParked, "not-parked"}, {Phase::InCall, "in-call"}, {Phase::Failed, "failed"}}) {
             s.phase = phase;
+            s.percent = phase == Phase::Downloading ? 47 : 0;
             x.ui.set_update(s);
             shot(name);
             x.tap(Hit::Update); // not while it is at it, again after that
@@ -1439,7 +1457,8 @@ void test_updater() {
     char tmp[] = "/tmp/carplay_test_update_XXXXXX";
     CHECK(::mkdtemp(tmp) != nullptr);
     const std::string d = tmp, script = d + "/update.sh";
-    write_text(script, "echo $1 $2 >> '" + d + "/calls'\ncase $1 in apply) sleep 0.3; ls /proc/$$/fd | wc -l > '" + d + "/fds'; echo $$ $(ps -o sid= -p $$) > '" + d + "/ids';;\n"
+    write_text(script, "echo $* >> '" + d + "/calls'\ncase $1 in apply) sleep 0.3; ls /proc/$$/fd | wc -l > '" + d + "/fds'; echo $$ $(ps -o sid= -p $$) > '" + d + "/ids';;\n"
+                       "fetch) while [ -e '" + d + "/slow' ]; do sleep 0.02; done; cat '" + d + "/fetch';;\n"
                        "*) cat '" + d + "/'$1;; esac\n");
     const auto calls = [&] { std::ifstream f(d + "/calls"); return std::string(std::istreambuf_iterator<char>(f), {}); };
     std::mutex mu;
@@ -1454,22 +1473,34 @@ void test_updater() {
         return false;
     };
     const auto make = [&] {
-        return std::make_unique<Updater>(Updater::Setup{script, "1.0.0", d, d + "/log"}, Updater::Hooks{
+        return std::make_unique<Updater>(Updater::Setup{script, "1.0.0", d, d + "/log", d + "/package"}, Updater::Hooks{
             [&](const UpdateState& s) { std::lock_guard<std::mutex> lk(mu); states.push_back(s); },
             [&](Updater::News n, const std::string& v) { std::lock_guard<std::mutex> lk(mu); news.emplace_back(n, v); },
             [&] { return call.load(); }});
     };
-    write_text(d + "/check", "version=1.0.1\nnew\n");
+    write_text(d + "/check", "failed\n");
     write_text(d + "/parked", "no\n");
     write_text(d + "/fetch", "bad\n");
     auto u = make();
     u->install(); // nothing known yet
     CHECK(calls().empty());
     u->look();
-    CHECK(wait(Phase::Available));
-    u->look(); // not every time the window opens
+    ::usleep(200000);
+    { std::lock_guard<std::mutex> lk(mu); CHECK(states.empty()); } // no answer: only of interest to one who asked
+    u->check();
+    { std::lock_guard<std::mutex> lk(mu); CHECK(!states.empty() && states.front().phase == Phase::Checking); }
+    CHECK(wait(Phase::CheckFailed));
+    write_text(d + "/check", "none\n");
+    u->check();
+    CHECK(wait(Phase::UpToDate));
+    u->install(); // still nothing
+    u->look();    // not every time the window opens
     ::usleep(100000);
-    CHECK(calls() == "check 1.0.0\n");
+    CHECK(calls() == "check 1.0.0\ncheck 1.0.0 now\ncheck 1.0.0 now\n");
+    write_text(d + "/check", "version=1.0.1\nsize=1000\nnew\n");
+    u = make();
+    u->look();
+    CHECK(wait(Phase::Available));
     { std::lock_guard<std::mutex> lk(mu); CHECK(news.size() == 1 && news[0].first == Updater::News::Available && news[0].second == "1.0.1"); }
     u->install();
     CHECK(wait(Phase::NotParked));
@@ -1483,6 +1514,17 @@ void test_updater() {
     CHECK(wait(Phase::Failed)); // the package was not in order
     CHECK(calls().find("apply") == std::string::npos);
     write_text(d + "/fetch", "ready\n");
+    write_text(d + "/slow", "");
+    write_text(d + "/package", std::string(420, 'x'));
+    u->install();
+    CHECK(wait(Phase::Downloading));
+    u->check(); // not now
+    u->poll(now_ms());
+    { std::lock_guard<std::mutex> lk(mu); CHECK(states.back().phase == Phase::Downloading && states.back().percent == 42); }
+    write_text(d + "/parked", "no\n"); // drove off meanwhile
+    ::unlink((d + "/slow").c_str());
+    CHECK(wait(Phase::NotParked));
+    write_text(d + "/parked", "yes\n");
     const int leak = ::open("/dev/null", O_RDONLY); // like a listening socket: must not be handed on
     u->install();
     CHECK(wait(Phase::Restarting));

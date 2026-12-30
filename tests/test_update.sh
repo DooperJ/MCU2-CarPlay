@@ -58,6 +58,7 @@ is "not again at once" "$(up check 1.0.0)" failed
 echo $(($(date +%s) - 3700)) > "$ST/update_tried"
 OUT="$(sh "$S/update.sh" check 1.0.0 2>/dev/null)"
 is "new version" "$OUT" "version=1.0.1
+size=$(wc -c < "$T/dist/Test-App-1.0.1.tar.gz")
 note=第一点
 note=第二点
 new"
@@ -66,8 +67,11 @@ mv "$R/latest" "$R/away"
 is "same day" "$(up check 1.0.0)" new
 echo 2000-01-01 > "$ST/update_day"
 is "next day without network, still known" "$(up check 1.0.0)" new
+is "asked by the user without network" "$(up check 1.0.1 now)" failed
 is "next day without network, up to date" "$(up check 1.0.1)" failed
 mv "$R/away" "$R/latest"
+is "still too early after that attempt" "$(up check 1.0.1)" failed
+is "the user need not wait" "$(up check 1.0.1 now)" none
 fresh # or the failed attempt just now would hold back the next one
 for v in 1.0.1:none 1.0.2:none 1.1.0:none 2.0.0:none 1.0.1-rc.1:new 1.0.0-rc.3:new 0.9.10:new 1.0.10:none; do
     is "installed ${v%:*}" "$(up check "${v%:*}")" "${v#*:}"
@@ -116,13 +120,14 @@ is "result" "$(cat "$ST/update_result")" "back 1.0.2"
 grep -q new "$T/run/log" && kill -0 "$(cat "$T/run/pid")" || fail "the version before does not run again"
 is "scripts are back" "$(cat "$S/start-note")" 1.0.1
 [ -z "$(find "$A" -name '*.back')" ] || fail "something is left over"
-is "not offered again" "$(up check 1.0.1)" none
+is "not offered again" "$(up check 1.0.1)" held
+is "but the user may try" "$(up check 1.0.1 now)" new
 # One that does not even start with these libraries is never installed.
 program worse 127 '' | release 1.0.3 Test-App
 echo 2000-01-01 > "$ST/update_day"
 is "the next one is offered" "$(up check 1.0.1)" new
 is "cannot start" "$(up fetch)" bad
-is "not offered again" "$(up check 1.0.1)" none
+is "not offered again" "$(up check 1.0.1)" held
 program fine 0 '' | release 1.0.4 Test-App
 echo 2000-01-01 > "$ST/update_day"
 is "the one after that" "$(up check 1.0.1)" new
