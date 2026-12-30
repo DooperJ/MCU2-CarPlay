@@ -1,4 +1,5 @@
 #include "audio/audio_engine.h"
+#include "audio/no_denormals.h"
 #include "audio/sinc.h"
 #include "common/log.h"
 
@@ -374,7 +375,7 @@ namespace {
 constexpr int kMicBufferMs = 200;
 
 // 48 kHz mono, handed over packet by packet. The buffer is there for the times when the car is busy and this thread
-// comes late: with 80 ms a call over the cable lost 5 % of its sound. Normally less than one packet waits in it.
+// comes late. Normally less than one packet waits in it.
 int set_capture_params(snd_pcm_t* cap, snd_pcm_uframes_t period) {
     snd_pcm_uframes_t buffer = 48 * kMicBufferMs;
     snd_pcm_hw_params_t* hw = nullptr;
@@ -392,6 +393,7 @@ int set_capture_params(snd_pcm_t* cap, snd_pcm_uframes_t period) {
 
 void AudioEngine::mic_loop(MicUplinkConfig cfg) {
     if (::setpriority(PRIO_PROCESS, 0, -10) != 0) LOGD(kTag, "no priority boost for the microphone");
+    const NoDenormals fast; // the encoder as well
     LOGI(kTag, "opening on-demand mic app_in_voice for %s (%s %dHz, %d ms packets)",
          cfg.audio_type.c_str(),
          cfg.codec == AudioCodecKind::Opus ? "Opus" : "LPCM",
@@ -448,7 +450,8 @@ void AudioEngine::mic_loop(MicUplinkConfig cfg) {
     std::vector<int16_t> cap_buf(cap_frames);
     uint8_t opus_out[1024];
     uint64_t last_read_ms = now_ms(), longest_read_ms = 0;
-    snd_pcm_sframes_t most_waiting = 0;
+    snd_pcm_sframes_t waiting = 0, most_waiting = 0;
+    uint64_t first_read_ms = 0, frames_since = 0; // to see how much sound is missing
     bool first_read = true;
 
     while (!mic_stop_.load() && !stop_.load()) {
@@ -489,7 +492,10 @@ void AudioEngine::mic_loop(MicUplinkConfig cfg) {
             mic_square_sum_ += sum;
             mic_square_n_ += static_cast<uint64_t>(got);
         }
-        most_waiting = std::max(most_waiting, snd_pcm_avail_update(cap));
+        waiting = std::max<snd_pcm_sframes_t>(0, snd_pcm_avail_update(cap));
+        most_waiting = std::max(most_waiting, waiting);
+        if (first_read) first_read_ms = now_ms();
+        else frames_since += static_cast<uint64_t>(got);
         {
             const uint64_t t = now_ms();
             if (!first_read) longest_read_ms = std::max(longest_read_ms, t - last_read_ms);
@@ -520,11 +526,13 @@ void AudioEngine::mic_loop(MicUplinkConfig cfg) {
     snd_pcm_drop(cap);
     snd_pcm_close(cap);
     std::lock_guard<std::mutex> lk(mic_stats_mu_);
-    LOGI(kTag, "closed on-demand mic app_in_voice: %llu ms, %llu frames, %llu packets, %llu read errors, longest wait %llu ms, "
+    const int64_t lost_ms = mic_stats_.errors == 0 ? 0
+        : static_cast<int64_t>(last_read_ms - first_read_ms) - static_cast<int64_t>(frames_since / 48) - waiting / 48;
+    LOGI(kTag, "closed on-demand mic app_in_voice: %llu ms, %llu frames, %llu packets, %llu read errors, %lld ms lost, longest wait %llu ms, "
                "at most %ld of %d ms in the buffer, peak %d of 32768",
          static_cast<unsigned long long>(now_ms() - mic_since_), static_cast<unsigned long long>(mic_stats_.frames),
          static_cast<unsigned long long>(mic_stats_.packets), static_cast<unsigned long long>(mic_stats_.errors),
-         static_cast<unsigned long long>(longest_read_ms), static_cast<long>(most_waiting / 48), kMicBufferMs, mic_stats_.peak);
+         static_cast<long long>(std::max<int64_t>(0, lost_ms)), static_cast<unsigned long long>(longest_read_ms), static_cast<long>(most_waiting / 48), kMicBufferMs, mic_stats_.peak);
 }
 
 } // namespace carplay

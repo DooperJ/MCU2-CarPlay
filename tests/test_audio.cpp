@@ -15,6 +15,7 @@ extern "C" {
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <map>
 #include <memory>
 #include <random>
@@ -694,6 +695,49 @@ std::vector<float> talk(double seconds, double pitch, float level, uint32_t seed
 
 // A call as in the car: the microphone hears the speakers as loud as they are sent, 231 ms later, with the
 // cabin's reflections and a little distortion. First only the other side talks, then both, then only the user.
+double cpu_ms() {
+    timespec t{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return static_cast<double>(t.tv_sec) * 1e3 + static_cast<double>(t.tv_nsec) * 1e-6;
+}
+
+// Silence must not take longer than sound (numbers close to 0, see no_denormals.h): the car could not keep up.
+void test_silence_is_fast() {
+    std::mt19937 rng(1);
+    std::normal_distribution<float> normal(0, 1);
+    int err = 0;
+    OpusEncoder* enc = opus_encoder_create(48000, 1, OPUS_APPLICATION_VOIP, &err);
+    CHECK(enc && err == OPUS_OK && opus_encoder_ctl(enc, OPUS_SET_BITRATE(96000)) == OPUS_OK); // as the phone
+    EchoCanceller mic;
+    AudioMixer mixer;
+    const AudioFormat fmt{AudioCodecKind::Opus, 48000, 1, 100, "telephony"};
+    double clean[2] = {}, play[2] = {};
+    uint16_t seq = 0;
+    for (const int silent : {0, 1}) {
+        for (int n = 0; n < 500; ++n) {
+            int16_t far[kPeriod], out[kPeriod * 2], block[kPeriod];
+            uint8_t packet[1500];
+            for (size_t i = 0; i < kPeriod; ++i) far[i] = silent ? 0 : static_cast<int16_t>(2500 * normal(rng));
+            const int len = opus_encode(enc, far, static_cast<int>(kPeriod), packet, sizeof(packet));
+            CHECK(len > 0);
+            mixer.push_packet(100, fmt, seq++, packet, static_cast<size_t>(len));
+            double t = cpu_ms();
+            mixer.render_s16le(out, kPeriod);
+            if (n >= 100) play[silent] += cpu_ms() - t;
+            for (size_t i = 0; i < kPeriod; ++i) block[i] = static_cast<int16_t>(out[i * 2] / 2 + 13 * normal(rng));
+            t = cpu_ms();
+            mic.played(out, kPeriod);
+            mic.clean(block, kPeriod);
+            if (n >= 100) clean[silent] += cpu_ms() - t;
+        }
+    }
+    opus_encoder_destroy(enc);
+    std::printf("       20 ms of voice / of silence: microphone %.2f / %.2f ms, playback %.2f / %.2f ms\n", clean[0] / 400,
+                clean[1] / 400, play[0] / 400, play[1] / 400);
+    CHECK(clean[1] < 2 * clean[0] && play[1] < 3 * play[0]);
+    std::printf("[PASS] test_silence_is_fast\n");
+}
+
 // The driver as quiet as in the car's microphone channel, standing still and driving: as loud as a voice should be,
 // without the noise of the car growing as much.
 void test_quiet_voice() {
@@ -813,7 +857,7 @@ int main(int argc, char** argv) {
     }
     if (only.empty() || only == "car") test_as_in_the_car();
     if (only.empty() || only == "clocks") test_clocks_differ();
-    if (only.empty() || only == "echo") test_echo(), test_quiet_voice();
+    if (only.empty() || only == "echo") test_echo(), test_quiet_voice(), test_silence_is_fast();
     std::printf("ALL AUDIO TESTS PASSED!\n");
     return 0;
 }

@@ -1,4 +1,5 @@
 #include "audio/echo_canceller.h"
+#include "audio/no_denormals.h"
 #include "common/log.h"
 
 #include <api/audio/audio_processing.h>
@@ -35,6 +36,7 @@ EchoCanceller::~EchoCanceller() = default;
 
 void EchoCanceller::played(const int16_t* stereo, size_t frames) {
     if (!impl_->apm) return;
+    const NoDenormals fast;
     static const webrtc::StreamConfig in(kRate, 2), out(kRate, 1);
     int16_t unused[kBlock];
     for (size_t i = 0; i + kBlock <= frames; i += kBlock) impl_->apm->ProcessReverseStream(stereo + i * 2, in, out, unused);
@@ -42,6 +44,7 @@ void EchoCanceller::played(const int16_t* stereo, size_t frames) {
 
 void EchoCanceller::clean(int16_t* mono, size_t frames) {
     if (!impl_->apm) return;
+    const NoDenormals fast;
     static const webrtc::StreamConfig cfg(kRate, 1);
     const auto energy = [&] {
         double sum = 0;

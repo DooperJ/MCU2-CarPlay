@@ -1,4 +1,5 @@
 #include "audio/audio_mixer.h"
+#include "audio/no_denormals.h"
 #include "audio/sinc.h"
 #include "common/log.h"
 
@@ -290,6 +291,7 @@ size_t AudioMixer::play(Channel& ch, float* sum, size_t frames, const float* gai
 }
 
 bool AudioMixer::render_s16le(int16_t* out_s16le, size_t frames) {
+    const NoDenormals fast;
     std::lock_guard<std::mutex> lk(mu_);
     bool alt_plays = false;
     for (auto& ch : channels_) {
