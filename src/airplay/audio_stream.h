@@ -15,10 +15,13 @@ enum class AudioCodecKind { Lpcm, Opus, AacLc };
 
 struct AudioFormat {
     AudioCodecKind codec = AudioCodecKind::Lpcm;
-    int sample_rate = 48000;
+    int sample_rate = 48000; // of the decoded sound; Opus: always 48000, whatever the phone encodes
     int channels = 2;
     int stream_type = 100; // 100=MainAudio, 101=AltAudio, 102=MainHighAudio
     std::string audio_type = "media";
+    int opus_rate = 0;       // what the phone encodes, 16000, 24000 or 48000; its RTP clock runs at that rate
+
+    int clock_rate() const { return opus_rate ? opus_rate : sample_rate; }
 
     static AudioFormat from_bits(uint64_t bits, int stream_type, const std::string& audio_type);
 };
@@ -34,6 +37,10 @@ struct MicUplinkConfig {
     int opus_bitrate = 48000;
     Ip6Endpoint peer;
     Bytes key32;
+
+    // Length of a PCM packet, `asked` by the phone or 0. One that does not fit into a network packet would be
+    // split on its way, and the phone drops those: the other side of a call hears nothing.
+    static int pcm_frame_ms(int sample_rate, int asked);
 };
 
 class AudioStream {

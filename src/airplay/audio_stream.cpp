@@ -25,6 +25,7 @@ AudioFormat AudioFormat::from_bits(uint64_t bits, int stream_type, const std::st
         f.codec = AudioCodecKind::Opus;
         f.sample_rate = 48000;
         f.channels = 1;
+        f.opus_rate = (bits & 0x10000000ULL) ? 16000 : (bits & 0x20000000ULL) ? 24000 : 48000;
         return f;
     }
     if (bits & (0x400000ULL | 0x800000ULL)) {
@@ -50,6 +51,12 @@ AudioFormat AudioFormat::from_bits(uint64_t bits, int stream_type, const std::st
         default:        f.sample_rate = 48000; f.channels = 2; break;
     }
     return f;
+}
+
+int MicUplinkConfig::pcm_frame_ms(int sample_rate, int asked) {
+    constexpr int kFits = 1500 - 40 - 8 - static_cast<int>(kRtpHdrLen + kTagLen + kNonceLen); // IPv6, UDP
+    const int ms = asked > 0 ? std::clamp(asked, 5, 60) : 20;
+    return sample_rate * ms / 1000 * 2 <= kFits ? ms : 10;
 }
 
 AudioStream::AudioStream(INetStack& stack, Bytes key32, AudioFormat fmt)
@@ -142,7 +149,7 @@ void AudioStream::on_rtp(const uint8_t* wire, size_t len) {
         LOGI(kTag, "audio type=%d (%s) pkt=%llu payload=%zuB rate=%d ch=%d",
              fmt_.stream_type, fmt_.audio_type.c_str(),
              static_cast<unsigned long long>(rx_ok_), plain->size(),
-             fmt_.sample_rate, fmt_.channels);
+             fmt_.clock_rate(), fmt_.channels);
     }
     if (!started_) {
         started_ = true;

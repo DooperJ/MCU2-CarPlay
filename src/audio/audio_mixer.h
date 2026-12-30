@@ -4,7 +4,6 @@
 #include "audio/aac_decoder.h"
 
 #include <cstdint>
-#include <deque>
 #include <list>
 #include <map>
 #include <memory>
@@ -21,6 +20,7 @@ namespace carplay {
 // - a packet that is still missing when its turn comes leaves its time silent (calls: the decoder conceals it)
 // - with an empty queue the sound stands still, and goes on with the next packet
 // - a stream that ends is played to its end
+// 48 kHz sound passes unchanged, sample by sample, unless its speed is being trimmed to the phone's clock.
 // Navigation and Siri (101) lower the main sound by 12 dB.
 class AudioMixer {
 public:
@@ -59,8 +59,6 @@ public:
     Report report() const; // of all streams so far
 
 private:
-    static constexpr int kPast = 7; // played samples the interpolation still needs
-
     struct OpusDelete {
         void operator()(OpusDecoder* d) const;
     };
@@ -78,11 +76,10 @@ private:
         double delay_frames = 0;         // from here on at 48 kHz
         bool begun = false;              // the first packet has been played
 
-        std::deque<float> fifo;          // decoded, L,R
-        double resamp_pos = 0.0;
-        float prev_l = 0.0f, prev_r = 0.0f;
-        double out_pos = 0.0;            // between two samples, while the speed is not 1
-        float past[kPast * 2] = {};      // the last played samples, oldest first
+        std::vector<float> pcm;          // decoded, L,R, at the stream's own rate; the first ones are played already
+        size_t at = 0;                   // the next one to be played, in frames
+        double part = 0.0;               // of the way to the one after it
+        size_t waiting() const { return pcm.size() / 2 - at; }
 
         double speed = 1.0;              // follows the phone's clock
         double highest = 0, lowest = 1e18; // of the queue: since the last look at the speed; in all
@@ -108,7 +105,7 @@ private:
     static bool take_next(Channel& ch);
     static void end_gap(Channel& ch);
     static std::vector<float> decode(Channel& ch, const std::vector<uint8_t>& packet);
-    static void append_48k(Channel& ch, const std::vector<float>& pcm);
+    static size_t play(Channel& ch, float* sum, size_t frames, const float* gains);
     static void follow_clock(Channel& ch, size_t frames);
 
     mutable std::mutex mu_;

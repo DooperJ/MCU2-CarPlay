@@ -1,10 +1,10 @@
 #include "audio/audio_mixer.h"
+#include "audio/sinc.h"
 #include "common/log.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <cstring>
 #include <opus/opus.h>
 #include <utility>
 
@@ -24,33 +24,12 @@ constexpr size_t kSpeedFrames = 48000 * 5;          // longer than any pause bet
 constexpr double kMaxDriftRatio = 0.0025;           // ±0.25% (~4 cents, completely inaudible)
 constexpr double kDriftDeadband = 0.00015;          // exact 1:1 passthrough near target
 
-// Between two samples: a windowed sinc over 16 of them. Straight lines were audible in the consonants of a
-// call while the speed follows the phone's clock (7 kHz: 29 dB above the distortion, now as clean as the codec).
-constexpr int kTaps = 16, kPhases = 256;
-constexpr int kCentre = kTaps / 2 - 1; // the samples before it have been played already
+constexpr double kReturn = 0.00015;                 // so much faster or slower back to the phone's own samples
 
-struct SincTable {
-    float w[kPhases + 1][kTaps];
-    SincTable() {
-        constexpr double pi = 3.14159265358979323846;
-        for (int p = 0; p <= kPhases; ++p) {
-            double sum = 0;
-            for (int t = 0; t < kTaps; ++t) {
-                const double x = t - kCentre - static_cast<double>(p) / kPhases;
-                const double u = x / (kTaps / 2.0); // -1..1
-                const double window = std::fabs(u) >= 1 ? 0 : 0.42 + 0.5 * std::cos(pi * u) + 0.08 * std::cos(2 * pi * u);
-                const double s = std::fabs(x) < 1e-9 ? 1.0 : std::sin(pi * x) / (pi * x);
-                w[p][t] = static_cast<float>(s * window);
-                sum += s * window;
-            }
-            for (float& v : w[p]) v = static_cast<float>(v / sum);
-        }
-    }
-};
-static_assert(kCentre == 7, "AudioMixer::kPast");
-const SincTable& sinc_table() {
-    static const SincTable t;
-    return t;
+const SincTable& table_for(int rate) {
+    static const SincTable music(kSincTaps, 1024, 1.0, 11);   // 48 kHz trimmed a little, 44.1 kHz
+    static const SincTable speech(kSincTaps, 1024, 0.95, 8);  // nothing of its own above half its rate
+    return rate >= 44100 ? music : speech;
 }
 } // namespace
 
@@ -58,7 +37,10 @@ void AudioMixer::OpusDelete::operator()(OpusDecoder* d) const {
     opus_decoder_destroy(d);
 }
 
-AudioMixer::AudioMixer() = default;
+AudioMixer::AudioMixer() { // the tables now, not in the middle of the first sound
+    table_for(48000);
+    table_for(8000);
+}
 AudioMixer::~AudioMixer() = default;
 
 int AudioMixer::delay_ms(const AudioFormat& fmt) {
@@ -94,6 +76,8 @@ AudioMixer::Channel& AudioMixer::start_locked(int stream_type, const AudioFormat
         ok = ch.aac->ok();
     }
     if (!ok) LOGE(kTag, "no decoder for stream type=%d codec=%d: it stays silent", stream_type, static_cast<int>(fmt.codec));
+    ch.at = static_cast<size_t>(table_for(ch.fmt.sample_rate).before()); // silence before the first sample
+    ch.pcm.assign(ch.at * 2, 0.0f);
     return ch;
 }
 
@@ -129,7 +113,8 @@ double AudioMixer::frames_of(const Channel& ch, double packets) {
 }
 
 double AudioMixer::queued_frames(const Channel& ch) {
-    return frames_of(ch, static_cast<double>(ch.newest + 1 - ch.next)) + static_cast<double>(ch.fifo.size() / 2);
+    return frames_of(ch, static_cast<double>(ch.newest + 1 - ch.next)) +
+           static_cast<double>(ch.waiting()) * kOutRate / ch.fmt.sample_rate;
 }
 
 void AudioMixer::push_packet(int stream_type, const AudioFormat& fmt, uint16_t seq, const uint8_t* data, size_t len) {
@@ -226,7 +211,11 @@ bool AudioMixer::take_next(Channel& ch) {
     }
     if (pcm.empty()) pcm.assign(ch.packet_frames * static_cast<size_t>(ch.fmt.channels), 0.0f); // or damaged
     ++ch.next;
-    append_48k(ch, pcm);
+    const auto width = static_cast<size_t>(ch.fmt.channels);
+    for (size_t i = 0; i + width <= pcm.size(); i += width) {
+        ch.pcm.push_back(pcm[i]);
+        ch.pcm.push_back(pcm[i + width - 1]);
+    }
     return true;
 }
 
@@ -247,34 +236,6 @@ void AudioMixer::end_gap(Channel& ch) {
          static_cast<unsigned long long>(concealed), static_cast<unsigned long long>(skipped));
 }
 
-void AudioMixer::append_48k(Channel& ch, const std::vector<float>& pcm) {
-    const size_t width = static_cast<size_t>(ch.fmt.channels), frames = pcm.size() / width;
-    if (frames == 0) return;
-    const auto left = [&](size_t i) { return pcm[i * width]; };
-    const auto right = [&](size_t i) { return pcm[i * width + width - 1]; };
-    if (ch.fmt.sample_rate == kOutRate) {
-        for (size_t i = 0; i < frames; ++i) {
-            ch.fifo.push_back(left(i));
-            ch.fifo.push_back(right(i));
-        }
-        return;
-    }
-    // Linear interpolation to 48kHz
-    const double step = static_cast<double>(ch.fmt.sample_rate) / kOutRate;
-    double pos = ch.resamp_pos;
-    for (; pos < static_cast<double>(frames); pos += step) {
-        const int i0 = static_cast<int>(std::floor(pos));
-        const auto frac = static_cast<float>(pos - i0);
-        const float l0 = i0 < 0 ? ch.prev_l : left(static_cast<size_t>(i0)), r0 = i0 < 0 ? ch.prev_r : right(static_cast<size_t>(i0));
-        const size_t i1 = std::min(static_cast<size_t>(i0 + 1), frames - 1);
-        ch.fifo.push_back(l0 + (left(i1) - l0) * frac);
-        ch.fifo.push_back(r0 + (right(i1) - r0) * frac);
-    }
-    ch.prev_l = left(frames - 1);
-    ch.prev_r = right(frames - 1);
-    ch.resamp_pos = pos - static_cast<double>(frames);
-}
-
 // The phone's clock and the car's differ a little, and standing still makes the queue longer: play a little
 // faster or slower until the queue is as long as the delay again. Its longest within some seconds counts,
 // that is what it holds when no packet is late.
@@ -290,74 +251,74 @@ void AudioMixer::follow_clock(Channel& ch, size_t frames) {
     ch.measured = 0;
 }
 
+// Adds up to `frames` of the stream to `sum`; returns how many there were.
+size_t AudioMixer::play(Channel& ch, float* sum, size_t frames, const float* gains) {
+    if (ch.waiting() == 0) return 0;
+    const SincTable& table = table_for(ch.fmt.sample_rate);
+    const size_t end = ch.pcm.size() / 2;
+    for (int i = 0; i < table.taps() / 2; ++i) { // at the very end the last sample stands in for what is not there yet
+        ch.pcm.push_back(ch.pcm[end * 2 - 2]);
+        ch.pcm.push_back(ch.pcm[end * 2 - 1]);
+    }
+    const bool own_rate = ch.fmt.sample_rate == kOutRate;
+    const double step = ch.speed * ch.fmt.sample_rate / kOutRate;
+    size_t n = 0;
+    for (; n < frames && ch.at < end; ++n) {
+        const float* in = &ch.pcm[ch.at * 2];
+        float l = in[0], r = in[1];
+        if (ch.part != 0.0) table.stereo(in, ch.part, l, r); // on a sample the table would give that sample
+        else if (!own_rate) table.stereo(in, 0.0, l, r);
+        const float gain = gains ? gains[n] : 1.0f;
+        sum[n * 2] += l * gain;
+        sum[n * 2 + 1] += r * gain;
+
+        ch.part += step;
+        if (own_rate && ch.speed == 1.0 && ch.part != 1.0) { // no trimming: slowly back to the nearest sample
+            const double off = ch.part - std::round(ch.part);
+            ch.part = std::fabs(off) <= kReturn ? std::round(ch.part) : ch.part - std::copysign(kReturn, off);
+        }
+        const auto whole = static_cast<size_t>(ch.part);
+        ch.at += whole;
+        ch.part -= static_cast<double>(whole);
+    }
+    ch.pcm.resize(end * 2);
+    ch.at = std::min(ch.at, end);
+    const size_t keep = static_cast<size_t>(table.before()); // what the next ones still need before them
+    ch.pcm.erase(ch.pcm.begin(), ch.pcm.begin() + static_cast<std::ptrdiff_t>((ch.at - keep) * 2));
+    ch.at = keep;
+    return n;
+}
+
 bool AudioMixer::render_s16le(int16_t* out_s16le, size_t frames) {
     std::lock_guard<std::mutex> lk(mu_);
-    bool any_audio = false, alt_plays = false;
+    bool alt_plays = false;
     for (auto& ch : channels_) {
         follow_clock(ch, frames);
-        const auto wanted = static_cast<size_t>(std::ceil(static_cast<double>(frames) * ch.speed)) + kTaps;
-        while (ch.fifo.size() / 2 < wanted && take_next(ch)) {}
-        if (!ch.fifo.empty()) any_audio = true;
-        if (ch.type == 101 && !ch.fifo.empty()) alt_plays = true;
+        const SincTable& table = table_for(ch.fmt.sample_rate);
+        const double step = ch.fmt.sample_rate * (ch.speed + kReturn) / kOutRate;
+        const size_t wanted = static_cast<size_t>(std::ceil(static_cast<double>(frames) * step)) + static_cast<size_t>(table.taps() / 2 + 1);
+        while (ch.waiting() < wanted && take_next(ch)) {}
+        if (ch.type == 101 && ch.waiting() > 0) alt_plays = true;
     }
 
-    const SincTable& sinc = sinc_table();
+    bool any_audio = false;
+    std::vector<float> sum(frames * 2, 0.0f), gains(frames);
     const float duck = alt_plays ? kDuckTarget : 1.0f;
-    for (size_t i = 0; i < frames; ++i) {
-        main_duck_gain_ = main_duck_gain_ < duck ? std::min(duck, main_duck_gain_ + kDuckStep)
-                                                 : std::max(duck, main_duck_gain_ - kDuckStep);
-        float sum_l = 0.0f, sum_r = 0.0f;
-        for (auto& ch : channels_) {
-            if (ch.fifo.empty()) {
-                if (ch.begun && !ch.ending) ++ch.gap_empty;
-                continue;
-            }
-            const auto played = [&ch] {
-                std::memmove(ch.past, ch.past + 2, sizeof(ch.past) - 2 * sizeof(float));
-                ch.past[kPast * 2 - 2] = ch.fifo[0];
-                ch.past[kPast * 2 - 1] = ch.fifo[1];
-                ch.fifo.pop_front();
-                ch.fifo.pop_front();
-            };
-            float l = 0.0f, r = 0.0f;
-            if (ch.speed == 1.0 && ch.out_pos == 0.0) {
-                l = ch.fifo[0];
-                r = ch.fifo[1];
-                played();
-            } else {
-                const double at = ch.out_pos * kPhases;
-                const int phase = std::min(static_cast<int>(at), kPhases - 1);
-                const float part = static_cast<float>(at - phase);
-                const float* w0 = sinc.w[phase];
-                const float* w1 = sinc.w[phase + 1];
-                for (int t = 0; t < kTaps; ++t) {
-                    const float w = w0[t] + (w1[t] - w0[t]) * part;
-                    if (t < kCentre) {
-                        l += ch.past[t * 2] * w;
-                        r += ch.past[t * 2 + 1] * w;
-                    } else { // at the very end the last sample stands in for what is not there yet
-                        const size_t k = std::min(static_cast<size_t>(t - kCentre), ch.fifo.size() / 2 - 1) * 2;
-                        l += ch.fifo[k] * w;
-                        r += ch.fifo[k + 1] * w;
-                    }
-                }
-                ch.out_pos += ch.speed;
-                while (ch.out_pos >= 1.0 && !ch.fifo.empty()) {
-                    played();
-                    ch.out_pos -= 1.0;
-                }
-            }
-            const float gain = ch.type == 101 ? 1.0f : main_duck_gain_;
-            sum_l += l * gain;
-            sum_r += r * gain;
-        }
-        const auto to_s16 = [](float x) { return static_cast<int16_t>(std::lrint(std::clamp(x, -1.0f, 1.0f) * 32767.0f)); };
-        out_s16le[i * 2] = to_s16(sum_l);
-        out_s16le[i * 2 + 1] = to_s16(sum_r);
+    for (float& gain : gains) {
+        gain = main_duck_gain_ = main_duck_gain_ < duck ? std::min(duck, main_duck_gain_ + kDuckStep)
+                                                        : std::max(duck, main_duck_gain_ - kDuckStep);
+    }
+    for (auto& ch : channels_) {
+        const size_t played = play(ch, sum.data(), frames, ch.type == 101 ? nullptr : gains.data());
+        any_audio |= played > 0;
+        if (ch.begun && !ch.ending) ch.gap_empty += frames - played;
+    }
+    for (size_t i = 0; i < sum.size(); ++i) {
+        out_s16le[i] = static_cast<int16_t>(std::lrint(std::clamp(sum[i] * 32768.0f, -32768.0f, 32767.0f)));
     }
 
     for (auto it = channels_.begin(); it != channels_.end();) {
-        if (it->ending && it->fifo.empty() && it->packets.empty()) {
+        if (it->ending && it->waiting() == 0 && it->packets.empty()) {
             finish_locked(*it);
             it = channels_.erase(it);
         } else {

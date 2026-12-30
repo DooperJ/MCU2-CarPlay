@@ -528,16 +528,14 @@ RtspResponse AirPlayServer::handle_setup(const RtspRequest& req) {
                         mc.key32 = derive_stream_key(cid, "DataStream-Input-Encryption-Key");
                         if (fmt.codec == AudioCodecKind::Opus) {
                             mc.frame_ms = 20;
-                            mc.clock_rate = (fbits & 0x10000000ULL) ? 16000 :
-                                            ((fbits & 0x20000000ULL) ? 24000 : 48000);
+                            mc.clock_rate = fmt.clock_rate();
                             mc.opus_bitrate = (fbits & 0x40000000ULL) ? 96000 :
                                               ((fbits & 0x20000000ULL) ? 64000 : 48000);
                         } else {
                             int fpp = entry.get("framesPerPacket")
                                 ? static_cast<int>(entry.get("framesPerPacket")->as_int()) : 0;
-                            mc.frame_ms = (fpp > 0 && fmt.sample_rate > 0)
-                                ? std::clamp(static_cast<int>(std::llround(fpp * 1000.0 / fmt.sample_rate)), 5, 60)
-                                : 20;
+                            mc.frame_ms = MicUplinkConfig::pcm_frame_ms(
+                                fmt.sample_rate, static_cast<int>(std::llround(fpp * 1000.0 / fmt.sample_rate)));
                             mc.clock_rate = fmt.sample_rate;
                         }
                         if (mc.key32.size() == 32) mic_cfg = std::move(mc);
@@ -575,9 +573,9 @@ RtspResponse AirPlayServer::handle_setup(const RtspRequest& req) {
                         phone_control);
                     if (dport > 0 && cport > 0) {
                         audio_streams_[stype] = std::move(as);
-                        LOGI(kTag, "SETUP Audio type=%d (%s) codec=%d %dHz/%dch data=%u ctrl=%u mic=%d latency=%dms",
+                        LOGI(kTag, "SETUP Audio type=%d (%s) codec=%d %dHz/%dch format=0x%llx data=%u ctrl=%u mic=%d latency=%dms",
                              stype, atype_lo.c_str(), static_cast<int>(fmt.codec),
-                             fmt.sample_rate, fmt.channels, dport, cport, mic_cfg ? 1 : 0, lat_ms);
+                             fmt.clock_rate(), fmt.channels, static_cast<unsigned long long>(fbits), dport, cport, mic_cfg ? 1 : 0, lat_ms);
                         std::string keys;
                         for (const auto& kv : entry.dict_val) keys += " " + kv.first;
                         LOGI(kTag, "audio type=%d asked for with:%s", stype, keys.c_str());
@@ -688,12 +686,12 @@ RtspResponse AirPlayServer::handle_feedback() {
         const AudioMeta& m = kv.second;
         PlistValue e = PlistValue::make_dict();
         e.set("type", PlistValue::make_int(m.type));
-        e.set("sampleRate", PlistValue::make_int(m.fmt.sample_rate));
+        e.set("sampleRate", PlistValue::make_int(m.fmt.clock_rate()));
         if (m.started) {
             double elapsed = std::max(0.0, static_cast<double>(n_ns - m.origin_ns) / 1e9 -
                                       static_cast<double>(m.latency_ms) / 1000.0);
             uint64_t sample_time = (static_cast<uint64_t>(m.first_sample) +
-                                    static_cast<uint64_t>(std::llround(elapsed * m.fmt.sample_rate))) & 0xffffffffULL;
+                                    static_cast<uint64_t>(std::llround(elapsed * m.fmt.clock_rate()))) & 0xffffffffULL;
             e.set("streamConnectionID", PlistValue::make_uint(m.conn_id));
             e.set("timestamp", PlistValue::make_uint(s_ntp));
             e.set("timestampRawNs", PlistValue::make_uint(n_ns));

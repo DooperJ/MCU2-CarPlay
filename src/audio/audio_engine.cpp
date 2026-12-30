@@ -1,4 +1,5 @@
 #include "audio/audio_engine.h"
+#include "audio/sinc.h"
 #include "common/log.h"
 
 #include <algorithm>
@@ -423,6 +424,7 @@ void AudioEngine::mic_loop(MicUplinkConfig cfg) {
     std::atomic_store(&echo_, echo);
 
     MicPacketizer packetizer(cfg.key32, static_cast<uint8_t>(cfg.payload_type));
+    Downsampler downsampler(cfg.sample_rate);
     std::vector<int16_t> cap_buf(cap_frames);
     uint8_t opus_out[1024];
     uint64_t last_read_ms = now_ms(), longest_read_ms = 0;
@@ -483,14 +485,10 @@ void AudioEngine::mic_loop(MicUplinkConfig cfg) {
                 on_mic_packet_(cfg.peer, packetizer.seal(opus_out, static_cast<size_t>(nbytes), rtp_samples));
             }
         } else {
-            // Downsample 48kHz -> cfg.sample_rate if needed (e.g. 16kHz / 24kHz)
-            int decim = std::max(1, 48000 / std::max(8000, cfg.sample_rate));
-            size_t out_n = cap_frames / static_cast<size_t>(decim);
-            std::vector<int16_t> down(out_n);
-            for (size_t i = 0; i < out_n; ++i) down[i] = cap_buf[i * decim];
+            const std::vector<int16_t> down = downsampler.push(cap_buf.data(), cap_frames);
             Bytes be = MicPacketizer::swap_pcm_le_to_be(down.data(), down.size());
             if (on_mic_packet_) {
-                on_mic_packet_(cfg.peer, packetizer.seal(be.data(), be.size(), static_cast<uint32_t>(out_n)));
+                on_mic_packet_(cfg.peer, packetizer.seal(be.data(), be.size(), static_cast<uint32_t>(down.size())));
             }
         }
     }

@@ -2,6 +2,7 @@
 #include "airplay/hap_crypto.h"
 #include "audio/audio_mixer.h"
 #include "audio/echo_canceller.h"
+#include "audio/sinc.h"
 #include "phone_audio.h"
 
 extern "C" {
@@ -283,8 +284,135 @@ void test_clean_highs() {
         }
         worst = std::min(worst, 10 * std::log10(total / std::max(rest, 1e-3)));
     }
-    CHECK(worst > 45); // straight lines between the samples: below 30
+    CHECK(worst > 60); // straight lines between the samples: below 30
     std::printf("[PASS] test_clean_highs (%.0f dB)\n", worst);
+}
+
+// How far the best fitting tone of this frequency is above everything else, in dB
+template <class T>
+double tone_above_rest(const std::vector<T>& x, size_t from, double hz, double rate, double* level = nullptr) {
+    double c = 0, s = 0, cc = 0, ss = 0, cs = 0, rest = 0;
+    const double w = 2 * M_PI * hz / rate;
+    for (size_t i = from; i < x.size(); ++i) {
+        const double a = std::cos(w * static_cast<double>(i)), b = std::sin(w * static_cast<double>(i)), v = static_cast<double>(x[i]);
+        c += v * a; s += v * b; cc += a * a; ss += b * b; cs += a * b;
+    }
+    const double det = cc * ss - cs * cs, ka = (c * ss - s * cs) / det, kb = (s * cc - c * cs) / det;
+    for (size_t i = from; i < x.size(); ++i) {
+        const double v = static_cast<double>(x[i]) - ka * std::cos(w * static_cast<double>(i)) - kb * std::sin(w * static_cast<double>(i));
+        rest += v * v;
+    }
+    if (level) *level = std::sqrt(ka * ka + kb * kb);
+    return 10 * std::log10((ka * ka + kb * kb) / 2 * static_cast<double>(x.size() - from) / (rest + 1e-9));
+}
+
+// Speech at its own rate, in the phone's packets of 240 bytes: no hiss above it, no seam between the packets.
+void test_low_rates() {
+    for (const auto& [rate, channels] : {std::pair{8000, 2}, {16000, 1}, {24000, 2}, {32000, 1}, {44100, 2}}) {
+        for (const double part : {0.06, 0.25, 0.4}) {
+            const double hz = part * rate;
+            AudioMixer mixer;
+            Speaker speaker{mixer};
+            const AudioFormat fmt{AudioCodecKind::Lpcm, rate, channels, 101, "default"};
+            const int frames = 120 / channels;
+            int n = 0;
+            for (int period = 1; period <= 60; ++period) {
+                while (n < period * rate / 50) {
+                    Bytes b;
+                    for (int i = 0; i < frames; ++i, ++n) {
+                        const auto v = static_cast<uint16_t>(static_cast<int16_t>(std::lrint(10000 * std::sin(2 * M_PI * hz * n / rate))));
+                        for (int c = 0; c < channels; ++c) b.push_back(static_cast<uint8_t>(v >> 8)), b.push_back(static_cast<uint8_t>(v));
+                    }
+                    mixer.push_packet(101, fmt, static_cast<uint16_t>(n / frames), b.data(), b.size());
+                }
+                speaker.tick();
+            }
+            double level = 0;
+            const double above = tone_above_rest(speaker.left, 20 * kPeriod, hz, 48000, &level);
+            CHECK(above > 70 && std::fabs(level - 10000) < 20); // straight lines: 8 to 50
+            CHECK(mixer.report().interruptions == 0);
+        }
+    }
+    std::printf("[PASS] test_low_rates\n");
+}
+
+// The best there is at the car's 16 bits, up to the highest tones, and the samples as they came without trimming.
+void test_transparent() {
+    const SincTable table(kSincTaps, 1024, 1.0, 11);
+    for (const double hz : {1000.0, 10000.0, 18000.0, 20000.0}) {
+        std::vector<float> in, out;
+        for (int i = 0; i < 30000; ++i) in.insert(in.end(), 2, static_cast<float>(0.7 * std::sin(2 * M_PI * hz * i / 48000)));
+        double at = table.before();
+        for (; at < 29900; at += 1.0001) {
+            float l = 0, r = 0;
+            table.stereo(&in[static_cast<size_t>(at) * 2], at - std::floor(at), l, r);
+            CHECK(l == r);
+            out.push_back(l);
+        }
+        CHECK(tone_above_rest(out, 0, hz * 1.0001, 48000) > 108); // 16 bits: 98
+    }
+
+    // Random samples, with a time in between when the queue was too long and the speed was trimmed
+    AudioMixer mixer;
+    Speaker speaker{mixer};
+    const AudioFormat fmt = lpcm(100, "media", 2);
+    std::mt19937 rng(7);
+    std::vector<int16_t> sent;
+    uint16_t seq = 0;
+    const auto push = [&] {
+        Bytes b;
+        for (size_t i = 0; i < kPeriod; ++i) {
+            const auto v = static_cast<uint16_t>(rng());
+            sent.push_back(static_cast<int16_t>(v));
+            for (int c = 0; c < 2; ++c) b.push_back(static_cast<uint8_t>(v >> 8)), b.push_back(static_cast<uint8_t>(v));
+        }
+        mixer.push_packet(100, fmt, seq++, b.data(), b.size());
+    };
+    for (int i = 0; i < 4000; ++i) {
+        push();
+        if (i == 300) push(), push(); // 40 ms too much
+        speaker.tick();
+    }
+    const auto same = [&](size_t period) { // is it in there as it was sent?
+        const auto from = speaker.left.begin() + static_cast<std::ptrdiff_t>(period * kPeriod);
+        return std::search(sent.begin(), sent.end(), from, from + kPeriod) != sent.end();
+    };
+    CHECK(same(100) && !same(600) && same(speaker.left.size() / kPeriod - 1));
+    CHECK(mixer.report().interruptions == 0);
+    std::printf("[PASS] test_transparent\n");
+}
+
+void test_microphone() {
+    for (const int rate : {8000, 16000, 24000, 32000, 48000}) {
+        const int ms = MicUplinkConfig::pcm_frame_ms(rate, 0);
+        CHECK(ms == (rate == 48000 ? 10 : 20) && 40 + 8 + 12 + 24 + rate * ms / 1000 * 2 <= 1500);
+        const size_t block = static_cast<size_t>(48 * ms);
+        const auto record = [&](double hz) {
+            Downsampler down(rate);
+            std::vector<int16_t> in(block), out;
+            for (int n = 0, k = 0; k < 100; ++k) {
+                for (int16_t& v : in) v = static_cast<int16_t>(std::lrint(10000 * std::sin(2 * M_PI * hz * n++ / 48000)));
+                const auto part = down.push(in.data(), in.size());
+                CHECK(part.size() == static_cast<size_t>(rate * ms / 1000));
+                out.insert(out.end(), part.begin(), part.end());
+            }
+            return out;
+        };
+        double level = 0;
+        const auto voice = record(rate * 0.3);
+        CHECK(tone_above_rest(voice, voice.size() / 4, rate * 0.3, rate, &level) > 70 && std::fabs(level - 10000) < 20);
+        if (rate == 48000) continue;
+        const auto above = record(rate * 0.6); // would come back as 0.4 of the rate
+        for (size_t i = above.size() / 4; i < above.size(); ++i) CHECK(std::abs(above[i]) <= 4);
+    }
+    CHECK(MicUplinkConfig::pcm_frame_ms(16000, 40) == 40 && MicUplinkConfig::pcm_frame_ms(48000, 20) == 10);
+    // The clock the phone counts in; the decoder gives 48 kHz all the same
+    for (const auto& [bits, rate] : {std::pair{0x10000000, 16000}, {0x20000000, 24000}, {0x40000000, 48000}}) {
+        const auto f = AudioFormat::from_bits(static_cast<uint64_t>(bits), 100, "telephony");
+        CHECK(f.clock_rate() == rate && f.sample_rate == 48000 && f.codec == AudioCodecKind::Opus);
+    }
+    CHECK(AudioFormat::from_bits(0x8, 101, "default").clock_rate() == 8000 && AudioFormat::from_bits(0x800000, 102, "media").clock_rate() == 48000);
+    std::printf("[PASS] test_microphone\n");
 }
 
 // Music over Wi-Fi: in batches, one AAC packet lost for good.
@@ -636,6 +764,9 @@ int main(int argc, char** argv) {
         test_stream_ends();
         test_numbers_jump();
         test_clean_highs();
+        test_low_rates();
+        test_transparent();
+        test_microphone();
         test_aac();
         test_opus_conceals();
         test_stream_asks_again();
