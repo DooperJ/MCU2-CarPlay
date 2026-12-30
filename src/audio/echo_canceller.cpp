@@ -26,8 +26,10 @@ EchoCanceller::EchoCanceller() : impl_(std::make_unique<Impl>()) {
     auto& gain = cfg.gain_controller2;
     gain.enabled = true;
     gain.adaptive_digital.enabled = true;
-    gain.adaptive_digital.max_gain_db = 24;
-    gain.adaptive_digital.initial_gain_db = 6; // the first second still has some echo in it
+    gain.adaptive_digital.initial_gain_db = 18; // it only grows while the driver speaks: too late for short sentences
+    gain.adaptive_digital.max_gain_db = 36;
+    gain.adaptive_digital.max_output_noise_level_dbfs = -45;
+    gain.fixed_digital.gain_db = 4; // as loud as the other side, about -20 dB
     impl_->apm = webrtc::AudioProcessingBuilder().SetConfig(cfg).Create();
     if (!impl_->apm) LOGE("echo", "the echo canceller cannot be created: the other side will hear itself");
 }

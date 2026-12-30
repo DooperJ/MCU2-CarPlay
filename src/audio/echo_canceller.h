@@ -10,7 +10,7 @@ namespace carplay {
 // - Takes the loudspeaker out. The car's microphone channel contains whatever the speakers play, about as loud as
 //   we send it, 170 ms after it left our sound channel; the other side heard itself. AEC3 finds the delay by itself.
 // - Less noise of the car.
-// - Louder: the driver's voice is only at about -37 dB in that channel, 20 dB below what comes from the other side.
+// - Louder: the driver's voice is only at -45 to -52 dB in that channel, the other side's comes at about -18 dB.
 // played() and clean() may be called from different threads.
 class EchoCanceller {
 public:

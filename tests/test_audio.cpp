@@ -695,6 +695,55 @@ std::vector<float> talk(double seconds, double pitch, float level, uint32_t seed
 
 // A call as in the car: the microphone hears the speakers as loud as they are sent, 231 ms later, with the
 // cabin's reflections and a little distortion. First only the other side talks, then both, then only the user.
+// As in a call with a machine: it talks for 8 s, the driver answers with one short, quiet sentence, and again.
+void test_short_answers() {
+    constexpr int kSecond = 48000, kTurn = 10 * kSecond, kMine = kTurn * 3 / 4, kDelay = 171 * 48;
+    const auto rms = [](const std::vector<float>& v, int from, int to) {
+        double sum = 1e-12;
+        for (int i = from; i < to; ++i) sum += static_cast<double>(v[static_cast<size_t>(i)]) * v[static_cast<size_t>(i)];
+        return std::sqrt(sum / (to - from));
+    };
+    for (const double level : {-37.0, -45.0, -52.0}) {
+        auto far = talk(40, 120, 0.5f, 3), near = talk(40, 200, 0.5f, 9);
+        const auto far_gain = static_cast<float>(std::pow(10, -18 / 20.0) / rms(far, 0, kTurn));
+        const auto near_gain = static_cast<float>(std::pow(10, level / 20) / rms(near, 0, 4 * kTurn));
+        for (int i = 0; i < 4 * kTurn; ++i) {
+            const bool mine = i % kTurn >= kMine;
+            far[static_cast<size_t>(i)] *= mine ? 0 : far_gain;
+            near[static_cast<size_t>(i)] *= mine ? near_gain : 0;
+        }
+        std::mt19937 rng(1);
+        std::normal_distribution<float> normal(0, 0.0004f);
+        EchoCanceller mic;
+        std::vector<float> out(far.size());
+        int peak = 0;
+        for (int at = 0; at + static_cast<int>(kPeriod) <= 4 * kTurn; at += static_cast<int>(kPeriod)) {
+            int16_t played[kPeriod * 2], block[kPeriod];
+            for (int i = 0; i < static_cast<int>(kPeriod); ++i) {
+                const auto n = static_cast<size_t>(at + i);
+                played[i * 2] = played[i * 2 + 1] = static_cast<int16_t>(std::clamp(far[n], -1.0f, 1.0f) * 32767);
+                const float echo = at + i >= kDelay ? 0.17f * far[n - kDelay] : 0;
+                block[i] = static_cast<int16_t>(std::lrint(32767 * std::clamp(near[n] + echo + normal(rng), -1.0f, 1.0f)));
+            }
+            mic.played(played, kPeriod);
+            mic.clean(block, kPeriod);
+            for (size_t i = 0; i < kPeriod; ++i) {
+                out[static_cast<size_t>(at) + i] = static_cast<float>(block[i]) / 32768.0f;
+                peak = std::max(peak, std::abs(block[i]));
+            }
+        }
+        const auto db = [&](int from, int to) { return 20 * std::log10(rms(out, from, to)); };
+        double mine[4];
+        for (int n = 0; n < 4; ++n) mine[n] = db(n * kTurn + kMine + 4800, (n + 1) * kTurn);
+        const double echo = db(kTurn + kSecond, kTurn + 7 * kSecond);
+        std::printf("       voice at %.0f dB, sent: %.0f %.0f %.0f %.0f dB, echo left %.0f dB, peak %d\n", level, mine[0],
+                    mine[1], mine[2], mine[3], echo, peak);
+        for (const double v : mine) CHECK(v > -28 && v < -14); // the other side's voice comes at about -18 dB
+        CHECK(echo < mine[0] - 20 && peak < 32000);
+    }
+    std::printf("[PASS] test_short_answers\n");
+}
+
 double cpu_ms() {
     timespec t{};
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
@@ -738,7 +787,7 @@ void test_silence_is_fast() {
     std::printf("[PASS] test_silence_is_fast\n");
 }
 
-// The driver as quiet as in the car's microphone channel, standing still and driving: as loud as a voice should be,
+// A louder driver than usual, standing still and driving: as loud as a voice should be,
 // without the noise of the car growing as much.
 void test_quiet_voice() {
     for (const float noise : {-62.0f, -45.0f}) {
@@ -752,7 +801,7 @@ void test_quiet_voice() {
         const std::vector<int16_t> silence(kPeriod * 2, 0);
         std::vector<double> quiet_in, quiet_out;
         double in = 0, out = 0;
-        int peak = 0;
+        int peak = 0, clipped = 0;
         for (size_t at = 0; at + kPeriod <= voice.size(); at += kPeriod) {
             int16_t block[kPeriod];
             double before = 0, after = 0;
@@ -762,7 +811,7 @@ void test_quiet_voice() {
             }
             mic.played(silence.data(), kPeriod);
             mic.clean(block, kPeriod);
-            for (const int16_t v : block) after += static_cast<double>(v) * v, peak = std::max(peak, std::abs(v));
+            for (const int16_t v : block) after += static_cast<double>(v) * v, peak = std::max(peak, std::abs(v)), clipped += std::abs(v) > 32700;
             if (at < 6 * 48000) continue;
             in += before, out += after;
             quiet_in.push_back(before), quiet_out.push_back(after);
@@ -772,7 +821,8 @@ void test_quiet_voice() {
         const double louder = 10 * std::log10(out / in);
         const double noisier = 10 * std::log10((quiet_out[10] + 1) / quiet_in[10]);
         std::printf("       noise at %.0f dB: the voice %+.1f dB, the noise in its pauses %+.1f dB, peak %d\n", noise, louder, noisier, peak);
-        CHECK(louder > (noise < -50 ? 10 : 5) && louder < 18 && noisier < 2 && peak < 32000);
+        CHECK(louder > (noise < -50 ? 14 : 8) && louder < 21 && noisier < 8);
+        CHECK(clipped < 50); // of a million: the first word of a loud voice, until the gain has come down
     }
     std::printf("[PASS] test_quiet_voice\n");
 }
@@ -857,7 +907,7 @@ int main(int argc, char** argv) {
     }
     if (only.empty() || only == "car") test_as_in_the_car();
     if (only.empty() || only == "clocks") test_clocks_differ();
-    if (only.empty() || only == "echo") test_echo(), test_quiet_voice(), test_silence_is_fast();
+    if (only.empty() || only == "echo") test_echo(), test_quiet_voice(), test_short_answers(), test_silence_is_fast();
     std::printf("ALL AUDIO TESTS PASSED!\n");
     return 0;
 }
