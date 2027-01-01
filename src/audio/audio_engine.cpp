@@ -33,13 +33,15 @@ void sleep_until_monotonic_ns(uint64_t target_ns) {
 bool run_audiod_stream(const char* scope, const char* cmd) {
     char buf[512];
     std::snprintf(buf, sizeof(buf),
-                  "dbus-send --system --print-reply --type=method_call "
+                  "dbus-send --system --print-reply --reply-timeout=1000 --type=method_call "
                   "--dest=com.tesla.AudiodService /AudiodService "
-                  "com.tesla.AudiodService.stream string:\"%s\" string:\"%s\" >/dev/null 2>&1",
+                  "com.tesla.AudiodService.stream string:\"%s\" string:\"%s\" >/dev/null",
                   scope, cmd);
     int rc = std::system(buf);
     if (rc != 0) {
         LOGW(kTag, "AudiodService.stream(%s, %s) failed rc=%d", scope, cmd, rc);
+    } else {
+        LOGI(kTag, "AudiodService.stream(%s, %s) succeeded", scope, cmd);
     }
     return rc == 0;
 }
@@ -66,7 +68,6 @@ void AudioEngine::stop() {
     stop_mic();
     stop_.store(true);
     if (playback_thread_.joinable()) playback_thread_.join();
-    set_tesla_audio_route(false);
     mixer_.clear_all();
 }
 
@@ -91,31 +92,6 @@ bool AudioEngine::is_media1bridge_running() const {
     return st.find("run") == 0;
 }
 
-void AudioEngine::set_tesla_audio_route(bool enable) {
-    bool expected = !enable;
-    if (!route_enabled_.compare_exchange_strong(expected, enable)) return;
-
-    if (mode_ == AudioMode::Media1) {
-        if (enable) {
-            LOGI(kTag, "enabling AudiodService chromium1 cabin");
-            run_audiod_stream("audio-manager", "enable chromium1 cabin");
-        } else {
-            LOGI(kTag, "disabling AudiodService chromium1");
-            run_audiod_stream("audio-manager", "disable chromium1");
-        }
-    } else {
-        if (enable) {
-            LOGI(kTag, "switching media0 to teslabeats cabin");
-            run_audiod_stream("master-source-controller", "disable chromium-app");
-            run_audiod_stream("audio-manager", "enable teslabeats cabin");
-        } else {
-            LOGI(kTag, "restoring media0 to chromium-app cabin");
-            run_audiod_stream("audio-manager", "disable teslabeats");
-            run_audiod_stream("master-source-controller", "enable chromium-app cabin");
-        }
-    }
-}
-
 void AudioEngine::playback_loop() {
     // Prioritize audio writer thread on CPU 0,2,3 to resist UI/dashcam scheduling jitter
     // (isolcpus=1 remains strictly untouched for Tesla audiod)
@@ -136,15 +112,7 @@ void AudioEngine::playback_loop() {
     uint64_t xruns = 0; // since the device was opened
     bool bridge_up = (mode_ == AudioMode::Media1) && is_media1bridge_running();
 
-    auto desired_device = [&]() -> std::string {
-        if (mode_ == AudioMode::Media0) return "app_out_media";
-        // Adaptive routing:
-        // - When tesla.carplay (or browser) is open, QtCar runs /service/media1bridge
-        //   (media1_loop_in -> media1_out_loop). Write into dmix `app_out_media1` so audio
-        //   flows cleanly through media1bridge with zero SPSC collision!
-        // - When media1bridge is DOWN (CarPlay minimized), write directly to `media1_out_loop`.
-        return bridge_up ? "app_out_media1" : "media1_out_loop";
-    };
+    PlaybackRoute route(mode_, run_audiod_stream);
 
     auto close_pcm = [&]() {
         if (pcm) {
@@ -159,8 +127,6 @@ void AudioEngine::playback_loop() {
     };
 
     auto open_pcm = [&](const std::string& dev) -> bool {
-        if (pcm && active_dev == dev) return true;
-        close_pcm();
         int rc = snd_pcm_open(&pcm, dev.c_str(), SND_PCM_STREAM_PLAYBACK, 0);
         if (rc < 0) {
             LOGW(kTag, "snd_pcm_open(%s) failed: %s", dev.c_str(), snd_strerror(rc));
@@ -190,6 +156,7 @@ void AudioEngine::playback_loop() {
         active_dev = dev;
         xruns = 0;
         needs_prefill = true;
+        if (route.shared()) LOGI(kTag, "Using QtCar shared media output (app_out_media), check the media card");
         LOGI(kTag, "opened ALSA device %s (48000Hz 2ch S16_LE, buf=%lu period=%lu, media1bridge=%d)",
              active_dev.c_str(),
              static_cast<unsigned long>(al_buf_frames),
@@ -238,19 +205,12 @@ void AudioEngine::playback_loop() {
             bool now_up = is_media1bridge_running();
             if (now_up != bridge_up) {
                 bridge_up = now_up;
-                LOGI(kTag, "media1bridge state changed -> %s, switching ALSA target to %s",
-                     bridge_up ? "UP" : "DOWN", desired_device().c_str());
+                LOGI(kTag, "media1bridge state changed -> %s", bridge_up ? "UP" : "DOWN");
                 if (pcm) close_pcm();
+                route.release();
                 if (!bridge_up) {
-                    // Wait 80ms so QtCar's `disable chromium` (-200dB) completes first,
-                    // then immediately re-enable chromium1 if CarPlay audio is still active!
+                    // Wait for QtCar's `disable chromium` (-200dB) before choosing the next route.
                     ::usleep(80000);
-                    route_enabled_.store(false);
-                } else {
-                    // QtCar just enabled `chromium` + media1bridge; release our direct `chromium1` gate
-                    if (route_enabled_.load()) {
-                        set_tesla_audio_route(false);
-                    }
                 }
             }
         }
@@ -265,26 +225,18 @@ void AudioEngine::playback_loop() {
                 snd_pcm_prepare(pcm);
                 needs_prefill = true;
             }
-            if (pcm && (now - last_active_ms > 3000)) {
+            if (pcm && now - last_active_ms > 3000) {
                 close_pcm();
-                if (!bridge_up || mode_ == AudioMode::Media0) set_tesla_audio_route(false);
-                else route_enabled_.store(false);
             }
+            if (!pcm) route.release();
             ::usleep(10000);
             continue;
         }
         idle_since_ms = 0;
 
-        std::string target = desired_device();
-        if (!pcm || active_dev != target) {
-            // Only gate chromium1 ourselves when media1bridge is DOWN (when UP, QtCar owns `chromium`)
-            if (mode_ == AudioMode::Media0 || !bridge_up) {
-                set_tesla_audio_route(true);
-            }
-            if (!open_pcm(target)) {
-                ::usleep(100000);
-                continue;
-            }
+        if (!pcm && !open_pcm(route.select_device(bridge_up))) {
+            ::usleep(100000);
+            continue;
         }
 
         if (needs_prefill) {
@@ -339,9 +291,7 @@ void AudioEngine::playback_loop() {
     }
 
     close_pcm();
-    if (!bridge_up || mode_ == AudioMode::Media0) {
-        set_tesla_audio_route(false);
-    }
+    route.release();
 }
 
 void AudioEngine::start_mic(const MicUplinkConfig& cfg) {

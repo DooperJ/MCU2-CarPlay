@@ -208,6 +208,21 @@ sh bsa-dg-overlay.sh revert         # 撤销蓝牙补丁（用过无线才需要
 **车机一直搜不到 Wi-Fi**
 0.9.1 和更早版本的无线功能会造成这个问题。升级到新版后，重启一次车机。
 
+**Model Y 上歌曲在播放，车内没有声音**
+
+在固件 `2025.45.32.1` 上，车机缺少 `com.tesla.AudiodService`，导致有线 CarPlay 收到音乐数据后仍然无声（[问题 #4，反馈编号 XKZA](https://github.com/DooperJ/MCU2-CarPlay/issues/4)）。
+
+打开“投屏设置 → 更多 → 接管车机媒体”，保存后重新播放音乐。默认音频模式下，如果原厂桥接未运行且开启 `chromium1` 通道失败，程序会尝试通过 QtCar 的共享设备 `app_out_media` 播放。日志中出现 `Using QtCar shared media output` 表示共享设备已打开。
+
+**能听到音乐，但原厂媒体卡片不显示、方向盘无法切歌**
+
+在反馈车辆上，未订阅 Tesla 高级车载服务时，车机本地的 `VAPI_connectivityPackage` 为 `Base`，此时 `XimalayaWeb` 媒体卡片无法显示，方向盘也无法切歌。该车的排查记录如下，读回值仅反映车机本地配置。
+
+```sh
+/usr/local/bin/sdv VAPI_connectivityPackage Premium  # 将车机本地配置从 Base 改为 Premium
+/usr/local/bin/lv VAPI_connectivityPackage           # 读回确认
+```
+
 **图标打开后画面异常、没有声音或无线连不上**
 最简单的办法：在“投屏设置”最下面打开“问题反馈”，选择类型后点“确认上传”，记下显示的编号。它会上传最近 30 分钟的日志（包含手机名称），所以要在**重启车机前**、问题刚出现时操作。
 
