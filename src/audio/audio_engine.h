@@ -3,6 +3,7 @@
 #include "airplay/audio_stream.h"
 #include "audio/audio_mixer.h"
 #include "audio/echo_canceller.h"
+#include "audio/playback_route.h"
 
 #include <atomic>
 #include <functional>
@@ -11,11 +12,6 @@
 #include <thread>
 
 namespace carplay {
-
-enum class AudioMode {
-    Media1, // Default: media1_out_loop + AudiodService "enable chromium1 cabin"
-    Media0, // Alternative: app_out_media + "enable teslabeats cabin"
-};
 
 class AudioEngine {
 public:
@@ -57,14 +53,12 @@ private:
     void playback_loop();
     void mic_loop(MicUplinkConfig cfg);
     bool is_media1bridge_running() const;
-    void set_tesla_audio_route(bool enable);
 
     AudioMode mode_;
     AudioMixer mixer_;
     MicPacketCb on_mic_packet_;
 
     std::atomic<bool> stop_{false};
-    std::atomic<bool> route_enabled_{false};
     std::thread playback_thread_;
 
     std::mutex mic_mu_;

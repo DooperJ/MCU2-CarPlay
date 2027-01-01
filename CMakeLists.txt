@@ -244,6 +244,9 @@ add_executable(test_audio
 target_link_libraries(test_audio PRIVATE carplay_core)
 target_compile_options(test_audio PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 
+add_executable(test_audio_route tests/test_audio_route.cpp)
+target_include_directories(test_audio_route PRIVATE src)
+
 add_executable(test_ui
     tests/test_ui.cpp
 )
@@ -276,7 +279,7 @@ target_compile_definitions(test_links PRIVATE FAKE_BSA="$<TARGET_FILE:fake_bsa>"
 add_dependencies(test_links fake_bsa)
 
 enable_testing()
-foreach(t protocol ui media wireless links)
+foreach(t protocol ui media wireless links audio_route)
     add_test(NAME ${t} COMMAND test_${t})
 endforeach()
 add_test(NAME update COMMAND sh ${CMAKE_SOURCE_DIR}/tests/test_update.sh)
